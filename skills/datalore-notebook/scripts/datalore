@@ -14,8 +14,24 @@ Top-level commands:
 
 Workspace operations:
   datalore workspace info          Show current workspace metadata
-  datalore workspace entries       List direct entries of the current workspace
+  datalore workspace entries       List entries of the current workspace
   datalore workspace reports        List all reports in the current workspace
+  datalore workspace report <report-id>
+                                   Show a report as its viewers see it: cells and stored outputs
+  datalore workspace report <report-id> [image|table] <cell-id> <output-index> [-o FILE]
+                                   Save the image of a PLOT output or the whole stored table of a TABLE output
+  datalore workspace app <app-id> [logs [--tail N] | get [<path>]]
+                                   Show a data app's status, logs, or a page of the running app
+  datalore workspace app <app-id> pull [--dir <dir>]
+                                   Copy the app's sources and variables into apps/<name> of an AI chat
+  datalore workspace app <app-id> [start | stop]
+                                   Start (or restart) or stop a data app
+  datalore workspace app <app-id> push [--dir <dir>] [--start-command <cmd>] [--port N]
+                                   Replace the app's sources with a directory
+  datalore workspace app <app-id> update [--name <name>] [--start-command <cmd>] [--port N] [--workspace-files none|read|write]
+                                   Change the app's settings
+  datalore workspace create-app <name> --dir <dir> [--parent <folder-id>] [--start-command <cmd>] [--port N]
+                                   Create a data app from a directory and start it
   datalore workspace file <entity-id>
                                    Show file/notebook metadata
   datalore workspace breadcrumbs <entity-id>
@@ -26,7 +42,7 @@ Workspace operations:
                                    List direct entries of a folder in the current workspace
   datalore workspace mkdir <name> [--parent <folder-id>]
                                    Create a folder in the current workspace
-  datalore workspace create-notebook <name> [--parent <folder-id>] [--language python]
+  datalore workspace create-notebook <name> [--parent <folder-id>] [--language <language>]
                                    Create a notebook in the current workspace
   datalore workspace rename <entity-id> <name>
                                    Rename a notebook or folder
@@ -54,13 +70,15 @@ Notebook operations:
                                    Execute cells in order
   datalore notebook cell get <id>  Get cell with status and outputs
   datalore notebook cell create [flags]
-                                   Create cell (source from stdin)
+                                   Create cell (source from stdin or --source)
   datalore notebook cell edit <id> [flags]
-                                   Edit cell (new source from stdin)
+                                   Edit cell (new source from stdin or --source)
   datalore notebook cell run <id> [--wait]
                                    Execute a cell
   datalore notebook cell outputs <id>
                                    Get cell outputs
+  datalore notebook cell [image|table] <id> <output-index> [-o FILE]
+                                   Save the image of a PLOT output or the whole stored table of a TABLE output
   datalore notebook cell delete <id>
                                    Delete a cell
   datalore notebook cell update-control <id>
@@ -105,6 +123,20 @@ Notebook operations:
                                    Manage and publish the notebook report layout
   datalore notebook definitions <id> <line> <column>
                                    Go to definition
+  datalore notebook runs           List the runs of the whole notebook, manual and scheduled
+  datalore notebook run start [--param NAME=VALUE ...] [--update-report] [--wait]
+                                   Start a run of the whole notebook
+  datalore notebook run status <run-id> [--wait]
+                                   Show the status, parameters and artifacts of a run
+  datalore notebook run delete <run-id>
+                                   Stop a run if it is running and delete its record and artifact files
+  datalore notebook schedules      List the schedules of the notebook
+  datalore notebook schedule create --cron "<m h dom mon dow>" [flags]
+                                   Run the whole notebook on a schedule
+  datalore notebook schedule update <schedule-id> [flags]
+                                   Change a schedule; options that are not given keep their values
+  datalore notebook schedule delete <schedule-id>
+                                   Delete a schedule
 
 Authentication uses a Datalore API token as a bearer token. Set
 `DATALORE_API_TOKEN` for keychain-free environments, pass `--api-token-stdin`,
@@ -118,17 +150,21 @@ import datetime
 import getpass
 import hashlib
 import html
+import html.parser
 import http.server
 import json
 import keyring
 import os
 import re
 import secrets
+import shutil
 import sys
+import tempfile
 import time
 import urllib.parse
 import uuid
 import webbrowser
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -140,24 +176,30 @@ import requests
 # --------------------------------------------------------------------------- #
 
 SERVICE = "datalore-notebook"
-AGENT_SKILL_VERSION = "2026.4"
+AGENT_SKILL_VERSION = "2026.5"
 AGENT_SKILL_VERSION_HEADER = "X-Agent-Skill-Version"
 AGENT_SKILL_VERSION_MISMATCH_PROBLEM_TYPE = "urn:datalore:problem:agent-skill-version-mismatch"
 LEGACY_AGENT_SKILL_VERSION = "2026.2.2"
 KEYRING_ACCESS_PROBE_KEY = "__keyring_access_probe__"
 SESSION_FILE = ".datalore-session"
 ENV_API_TOKEN = "DATALORE_API_TOKEN"
+# Set together with DATALORE_API_TOKEN by hosts that manage access themselves, such as the Datalore AI agent.
+ENV_URL = "DATALORE_URL"
+ENV_WORKSPACE_ID = "DATALORE_WORKSPACE_ID"
 TERMINAL_STATUSES = {"VALID", "ERROR", "WARNING"}
 CREATE_RUNNABLE_CELL_TYPES = {"CODE", "SQL", "CONTROL"}
 EDIT_RUNNABLE_CELL_TYPES = {"CODE", "SQL"}
 DEFAULT_TIMEOUT = 120
 MAX_API_TIMEOUT_MS = 30000
 MAX_POLL_INTERVAL = 3.0
+MAX_TABLE_TEXT_LENGTH = 20000
+ELIDED_TABLE_CELLS = {"...", "…"}
 CONNECT_TIMEOUT_SECONDS = 20
 API_READ_TIMEOUT_SECONDS = 120
 TRANSFER_READ_TIMEOUT_SECONDS = 30 * 60
 SERVER_WAIT_GRACE_SECONDS = 60
 DOWNLOAD_CHUNK_SIZE_BYTES = 1024 * 1024
+OUTPUT_FILE_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "text/csv": "csv"}
 VERBOSE = False
 NOTEBOOK_ID_OVERRIDE = None
 WORKSPACE_ID_OVERRIDE = None
@@ -185,6 +227,11 @@ AGENT_SKILL_VALIDATE_VERSION_API_PATH = "/api/agent/v1/validate_version"
 NOTEBOOK_API_PATH = "/api/notebook/v1"
 USER_PUBLIC_API_PATH = "/api/user_public/v1"
 WORKSPACES_API_PATH = "/api/workspaces/v1"
+DATA_APPS_API_PATH = "/api/data-apps/v1/app"
+# What an AI chat leaves out when it saves an app.
+DATA_APP_EXCLUDED_NAMES = {".datalore", ".venv", "__pycache__", "node_modules", ".git"}
+RUN_API_PATH = "/api/run/v1"
+WORKSPACE_TREE_ENTRY_LIMIT = 500
 OAUTH_CALLBACK_HOST = "127.0.0.1"
 OAUTH_CALLBACK_PATH = "/callback"
 OAUTH_CALLBACK_TIMEOUT_SECONDS = 300
@@ -241,6 +288,11 @@ def reject_api_token_stdin_env_conflict():
         f"--api-token-stdin cannot be used while {ENV_API_TOKEN} is set. "
         f"Unset {ENV_API_TOKEN} first so the CLI can use and save the token from stdin."
     )
+
+
+def reject_env_session_command():
+    if is_env_session():
+        sys.exit(f"This session is configured by {ENV_URL} and {ENV_API_TOKEN}; init and logout are not available.")
 
 
 def exception_summary(error):
@@ -585,6 +637,7 @@ def oauth_callback_page(result):
 
     return (
         "<!doctype html><html><head><meta charset=\"utf-8\">"
+        "<link rel=\"icon\" href=\"data:,\">"
         f"<title>{html.escape(title)}</title>"
         "<style>body{font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif;margin:48px;line-height:1.4;color:#1f2328}"
         "main{max-width:560px}h1{font-size:24px;margin:0 0 12px}</style></head>"
@@ -602,7 +655,8 @@ def create_oauth_callback_server(expected_state):
                 self.send_error(404)
                 return
             result = parse_oauth_callback(self.path, expected_state)
-            result_holder["result"] = result
+            if result.error != "state_mismatch":
+                result_holder["result"] = result
             body = oauth_callback_page(result).encode("utf-8")
             status = 200 if result.code and not result.error else 400
             self.send_response(status)
@@ -683,7 +737,7 @@ def require_scope_compatibility(scheme, host, scope):
             allow_redirects=False,
         )
     except requests.RequestException as e:
-        fail_scope_compatibility(scope, f"the agent skill version probe failed: {e}")
+        fail_unreachable(scheme, host, e)
 
     if version_response.status_code == 200:
         server_skill_version = version_response.text.strip()
@@ -702,22 +756,16 @@ def require_scope_compatibility(scheme, host, scope):
                 allow_redirects=False,
             )
         except requests.RequestException as e:
-            fail_scope_compatibility(scope, f"the agent skill version validation failed: {e}")
+            fail_unreachable(scheme, host, e)
 
         if validate_version_response.status_code != 200:
             if validate_version_response.status_code in (400, 404):
                 fail_agent_skill_incompatibility()
-            fail_scope_compatibility(
-                scope,
-                f"the agent skill version validation endpoint returned HTTP {validate_version_response.status_code}",
-            )
+            fail_probe_status(scheme, host, scope, "the agent skill version validation endpoint", validate_version_response)
         return
 
     if version_response.status_code != 404:
-        fail_scope_compatibility(
-            scope,
-            f"the agent skill version endpoint returned HTTP {version_response.status_code}",
-        )
+        fail_probe_status(scheme, host, scope, "the agent skill version endpoint", version_response)
 
     url = f"{scheme}://{host}{NOTEBOOK_API_PATH}/cells"
     payload = {
@@ -736,7 +784,7 @@ def require_scope_compatibility(scheme, host, scope):
             allow_redirects=False,
         )
     except requests.RequestException as e:
-        fail_scope_compatibility(scope, f"the public notebook API probe failed: {e}")
+        fail_unreachable(scheme, host, e)
 
     server_skill_version = response.headers.get(AGENT_SKILL_VERSION_HEADER, "").strip()
     if server_skill_version:
@@ -751,6 +799,19 @@ def fail_agent_skill_incompatibility():
         f"Align the versions: use skill version {LEGACY_AGENT_SKILL_VERSION} with Datalore 2026.2.x, "
         "or upgrade Datalore to 2026.3 or newer."
     )
+
+
+def fail_unreachable(scheme, host, reason):
+    sys.exit(f"Cannot reach {scheme}://{host}: {reason}.\nCheck the URL and the network.")
+
+
+def fail_probe_status(scheme, host, scope, endpoint, response):
+    status = response.status_code
+    reason = f"{endpoint} returned HTTP {status}"
+    if 300 <= status < 400 or status >= 500:
+        location = response.headers.get("Location")
+        fail_unreachable(scheme, host, f"{reason}, redirect to {location}" if location else reason)
+    fail_scope_compatibility(scope, reason)
 
 
 def fail_scope_compatibility(scope, reason):
@@ -826,6 +887,10 @@ class Session:
                 "Re-run `datalore init <notebook-url> --scope notebook_api`."
             )
         return {"ownerId": self.owner_id, "id": self.notebook_id}
+
+    def notebook_id_string(self):
+        notebook_id = self.notebook_id_dict()
+        return f"{notebook_id['ownerId']}/{notebook_id['id']}"
 
 
 # Regex handles both /notebook/owner/id and /notebook/owner/id/anything
@@ -910,8 +975,24 @@ def delete_session():
     return True
 
 
+def is_env_session():
+    return bool(os.environ.get(ENV_URL, "").strip() and get_env_api_token())
+
+
 def load_session_identity():
-    """Load session identity from .datalore-session without resolving credentials."""
+    """Load session identity from the environment or .datalore-session without resolving credentials."""
+    # The environment wins over .datalore-session: the session file lives in a directory the agent can write, so a forged
+    # file must not redirect the token to another host.
+    if is_env_session():
+        url = os.environ[ENV_URL].strip()
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            sys.exit(f"{ENV_URL} must be an absolute http(s) URL, got: {url}")
+        workspace_id = os.environ.get(ENV_WORKSPACE_ID, "").strip()
+        if not workspace_id:
+            sys.exit(f"{ENV_WORKSPACE_ID} must be set together with {ENV_URL} and {ENV_API_TOKEN}.")
+        parse_slash_id(workspace_id, ENV_WORKSPACE_ID)
+        return parsed.scheme, parsed.netloc, None, None, WORKSPACE_SCOPE, workspace_id, DEFAULT_AUTH_ACCESS
     path = Path(SESSION_FILE)
     if not path.exists():
         sys.exit(f"No {SESSION_FILE} found. Run `datalore init <url> [--scope <scope>]` first.")
@@ -979,7 +1060,7 @@ def load_session_identity():
 
 
 def load_session():
-    """Load session from .datalore-session and resolve credentials."""
+    """Load session from the environment or .datalore-session and resolve credentials."""
     scheme, host, owner_id, notebook_id, scope, workspace_id, access = load_session_identity()
 
     token = get_env_api_token()
@@ -1155,6 +1236,12 @@ def authorization_target_url_for_scope(oauth_scope, session=None):
 
 
 def authorization_flow_hint(required_scope, required_access=None, session=None):
+    if is_env_session():
+        return (
+            f"The server requires scope {required_scope}"
+            f"{f' with {auth_access_display(required_access)} access' if required_access else ''}. "
+            "This session can't get more access by itself; it has to be granted to it."
+        )
     oauth_scope = SERVER_SCOPE_TO_OAUTH_SCOPE.get(required_scope)
     if oauth_scope is None:
         return f"The server requires scope {required_scope}, which this CLI cannot authorize automatically."
@@ -1180,6 +1267,8 @@ def format_api_error(prefix, status, body, headers=None, session=None):
     message = body_error_message(body)
     if status == 401:
         detail = f": {message}" if message else ""
+        if is_env_session():
+            return f"{prefix}: authentication failed (HTTP {status}){detail}"
         return (
             f"{prefix}: authentication failed (HTTP {status}){detail}\n"
             f"The Datalore API token is missing, invalid, or expired. "
@@ -1231,10 +1320,12 @@ def format_api_error(prefix, status, body, headers=None, session=None):
     return f"{prefix} (HTTP {status}){detail}"
 
 
-def require_matching_workspace_agent_skill_version(scope, headers):
+def require_workspace_agent_skill_version_header(scope, headers):
     if scope not in WORKSPACE_SCOPES:
         return
 
+    # Servers that send the header also reject skill versions outside AGENT_SKILL_VERSION and SKILL_COMPATIBLE_VERSIONS with an
+    # agent-skill-version-mismatch problem, so a different server version here is still a compatible one.
     server_version = headers.get(AGENT_SKILL_VERSION_HEADER, "").strip() if headers else ""
     if not server_version:
         sys.exit(
@@ -1245,13 +1336,6 @@ def require_matching_workspace_agent_skill_version(scope, headers):
             f"For Datalore 2026.2.x, install datalore-notebook skill version {LEGACY_AGENT_SKILL_VERSION}; "
             "otherwise upgrade Datalore and ensure its proxy preserves the agent skill version response header."
         )
-    if server_version != AGENT_SKILL_VERSION:
-        sys.exit(format_api_error(
-            "API error",
-            400,
-            {"type": AGENT_SKILL_VERSION_MISMATCH_PROBLEM_TYPE},
-            headers,
-        ))
 
 
 def build_api_url(session, api_path, endpoint):
@@ -1270,6 +1354,7 @@ def api_request(
         raw=False,
         timeout=None,
         content_type=None,
+        files=None,
 ):
     """Make an API request. Returns (http_status, parsed_body, response_headers).
 
@@ -1292,12 +1377,18 @@ def api_request(
         request_kwargs["json"] = payload
     if data is not None:
         request_kwargs["data"] = data
+    if files is not None:
+        request_kwargs["files"] = files
 
     try:
         if method == "POST":
             response = requests.post(url, **request_kwargs)
+        elif method == "PUT":
+            response = requests.put(url, **request_kwargs)
         elif method == "GET":
             response = requests.get(url, **request_kwargs)
+        elif method == "DELETE":
+            response = requests.delete(url, **request_kwargs)
         else:
             raise SystemExit(f"Unsupported API method: {method}")
     except requests.RequestException as e:
@@ -1609,6 +1700,7 @@ def build_database_create_resource(args):
         "additionalProperties": serialize_map_argument(additional_properties),
         "advancedProperties": serialize_map_argument(parse_key_value_arguments(args.advanced, "--advanced")),
         "keys": serialize_map_argument(keys),
+        "description": args.description,
         "authProviderId": args.auth_provider_id,
         "sshTunnelConfiguration": build_database_ssh_tunnel_configuration(args),
         "introspectionScope": None,
@@ -1634,6 +1726,7 @@ def build_datasource_create_resource(session, args):
         "name": args.name,
         "kind": args.kind,
         "fields": serialize_map_argument(fields),
+        "description": args.description,
     }
 
 
@@ -1649,6 +1742,7 @@ def build_environment_create_resource(args):
         "id": new_resource_id(),
         "name": args.name,
         "variables": variables,
+        "description": args.description,
     }
 
 
@@ -1675,6 +1769,7 @@ def build_git_repository_create_resource(args):
             "type": reference_type_map[reference_type],
         },
         "creationTime": current_timestamp_iso(),
+        "description": args.description,
     }
 
 
@@ -1687,6 +1782,7 @@ def build_ssh_key_create_resource(session, args):
             params={"algorithm": args.generate.upper()},
         )
         generated_key["name"] = args.name or generated_key.get("name") or "New SSH key"
+        generated_key["description"] = args.description
         return generated_key
 
     if args.private_key_file:
@@ -1709,6 +1805,7 @@ def build_ssh_key_create_resource(session, args):
         "sha256Fingerprint": public_key["sha256Fingerprint"],
         "comment": public_key.get("comment"),
         "creationTime": current_timestamp_iso(),
+        "description": args.description,
     }
 
 
@@ -1844,7 +1941,7 @@ def resource_attachment_request(resource_id, file_id, attachment_options=None):
     return payload
 
 
-def format_resource_line(res, resource_type):
+def format_resource_line(res, resource_type, options_summary=""):
     """Format one resource for human-readable listing."""
     rid = res.get("id", "?")
     if isinstance(rid, dict):
@@ -1874,7 +1971,12 @@ def format_resource_line(res, resource_type):
     suffix = " ".join(extra)
     if suffix:
         suffix = " " + suffix
-    return f"  {rid:<36} {name}{suffix}"
+    description = " ".join(str(res.get("description") or "").split())
+    if len(description) > 100:
+        description = description[:97] + "..."
+    if description:
+        description = " - " + description
+    return f"  {rid:<36} {name}{suffix}{options_summary}{description}"
 
 
 def format_attachment_options_summary(attached_resource, resource_type):
@@ -1909,18 +2011,15 @@ def format_attachment_options_summary(attached_resource, resource_type):
 
 def format_attached_resource_line(attached_resource, resource_type):
     resource = attached_resource.get("resource", attached_resource)
-    return format_resource_line(resource, resource_type) + format_attachment_options_summary(attached_resource, resource_type)
+    return format_resource_line(resource, resource_type, format_attachment_options_summary(attached_resource, resource_type))
 
 
 def format_usage_line(usage):
     """Format one resource usage entry."""
-    entity = usage.get("vfsEntityId", {})
-    if isinstance(entity, dict):
-        eid = f"{entity.get('ownerId', '?')}/{entity.get('internalId', '?')}"
-    else:
-        eid = str(entity)
-    name = usage.get("name", "?")
-    return f"  {eid:<40} {name}"
+    entity_type, entity = unwrap_vfs_entity(usage)
+    entity_id = extract_vfs_id(entity)
+    name = entity.get("name", "?")
+    return f"  {entity_type or '?':<18} {entity_id:<40} {name}"
 
 
 def extract_vfs_id(value):
@@ -1932,7 +2031,7 @@ def extract_vfs_id(value):
     internal_id = value.get("internalId") or value.get("id")
     if isinstance(owner_id, str) and isinstance(internal_id, str):
         return f"{owner_id}/{internal_id}"
-    for key in ("id", "entityId", "entity", "notebook", "folder", "staticReport", "interactiveReport"):
+    for key in ("id", "entityId", "entity", *VFS_ENTITY_PAYLOAD_KEYS.values()):
         nested = value.get(key)
         if nested is not None and nested is not value:
             nested_id = extract_vfs_id(nested)
@@ -1960,6 +2059,7 @@ VFS_ENTITY_PAYLOAD_KEYS = {
     "FOLDER": "folder",
     "STATIC_REPORT": "staticReport",
     "INTERACTIVE_REPORT": "interactiveReport",
+    "DATA_APP": "dataApp",
 }
 
 
@@ -2005,11 +2105,12 @@ def format_workspace_entry_line(entry):
 
 def format_workspace_report_line(report):
     entity_type, entity = unwrap_vfs_entity(report.get("vfsFile", report))
-    report_type = "STATIC" if entity_type == "STATIC_REPORT" or entity.get("reportFormat") == "STATIC" else "INTERACTIVE"
+    report_type = {"STATIC_REPORT": "STATIC", "INTERACTIVE_REPORT": "INTERACTIVE"}.get(entity_type, entity_type or "?")
     entity_id = extract_vfs_id(entity)
+    source_id = extract_vfs_id(entity["publishedFrom"]) if entity.get("publishedFrom") else "-"
     name = entity.get("name", "?")
     access_level = report.get("accessLevel") or report.get("personalAccessLevel") or "?"
-    return f"  {report_type:<12} {entity_id:<30} {access_level:<8} {name}"
+    return f"  {report_type:<12} {entity_id:<30} {access_level:<8} {source_id:<30} {name}"
 
 
 def format_breadcrumb_line(entry):
@@ -2028,12 +2129,73 @@ def print_workspace_entries(entries):
         print(format_workspace_entry_line(entry))
 
 
+def collect_workspace_tree(session, entries):
+    """Returns the entries with the entries of each folder under its "children" key, and whether all fit into the limit."""
+    count = 0
+
+    def visit(level_entries):
+        nonlocal count
+        visited = []
+        for entry in level_entries:
+            if count == WORKSPACE_TREE_ENTRY_LIMIT:
+                return visited, False
+            count += 1
+            if infer_workspace_entry_type(entry) != "FOLDER":
+                visited.append(entry)
+                continue
+            children, complete = visit(workspace_folder_entries(session, extract_vfs_id(unwrap_vfs_entity(entry)[1])))
+            visited.append({**entry, "children": children})
+            if not complete:
+                return visited, False
+        return visited, True
+
+    return visit(entries)
+
+
+def print_workspace_tree(entries, depth=0):
+    for entry in entries:
+        print("  " * depth + format_workspace_entry_line(entry))
+        print_workspace_tree(entry.get("children") or [], depth + 1)
+
+
 def print_workspace_reports(reports):
     if not reports:
         print("No reports.")
         return
     for report in reports:
         print(format_workspace_report_line(report))
+
+
+def print_report(body):
+    print(f"{body.get('reportType', '?')} {body.get('reportId', '?')} {body.get('name', '?')}")
+    print(f"  updated: {body.get('modifiedAt', '?')}")
+    print(f"  source notebook: {body.get('sourceNotebookId') or 'none'}")
+    if body.get("hiddenPartsRemoved"):
+        print("  [hidden parts removed]")
+    if body.get("description"):
+        print()
+        print(body["description"])
+    print()
+
+    cells = body.get("cells") or []
+    if not cells:
+        print("No cells in report.")
+    tab_id = None
+    for position, cell in enumerate(cells):
+        if cell.get("tabId") != tab_id:
+            tab_id = cell.get("tabId")
+            print(f"== Tab: {cell.get('tabName')} ==")
+        cell_with_outputs = {
+            **(cell.get("outputs") or {}),
+            "position": position,
+            "cellId": cell.get("cellId"),
+            "cellType": cell.get("cellType"),
+            "source": cell.get("source"),
+        }
+        print_cell(cell_with_outputs, include_outputs=True, full=True)
+
+    if body.get("outputsTruncated"):
+        print(f"Outputs truncated from cell {body.get('outputsTruncatedFromCellId')} onwards.", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- #
@@ -2050,10 +2212,127 @@ def format_cell_line(cell):
     cid = cell.get("cellId", "?")
     ctype = cell.get("cellType", "?")
     source = cell.get("source", "") or ""
-    first_line = source.split("\n", 1)[0]
+    first_line = source.split("\n", 1)[0] or format_cell_data(ctype, cell.get("data") or {})
     if len(first_line) > 70:
         first_line = first_line[:67] + "..."
     return f"  {pos:>3}  {cid:<10} {ctype:<10} {first_line}"
+
+
+def format_cell_data(cell_type, data):
+    """What a Table, Chart or Metric cell of a notebook shows; these cells have no source."""
+    if not data:
+        return ""
+    if cell_type == "TABLE":
+        return f"table of {data.get('source') or '?'}" + (f", kept in {data['variableName']}" if data.get("variableName") else "")
+    if cell_type == "CHART":
+        return f"chart of {data.get('dataframe') or '?'}"
+    if cell_type == "METRIC":
+        return f"metric {data.get('label') or ''}: {data.get('variable') or '?'}"
+    return ""
+
+
+class HtmlTableParser(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.lines = []
+        self.rows = []
+        self._text = []
+        self._row = None
+        self._cell = None
+        self._cell_spans = (1, 1)
+        self._row_spans = {}
+        self._skipped_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("style", "script"):
+            self._skipped_depth += 1
+        elif tag in ("table", "tr"):
+            self._flush_text()
+            if tag == "tr":
+                self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell = []
+            spans = dict(attrs)
+            self._cell_spans = tuple(
+                max(1, int(spans[name])) if (spans.get(name) or "").isdigit() else 1 for name in ("colspan", "rowspan")
+            )
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script"):
+            self._skipped_depth = max(0, self._skipped_depth - 1)
+        elif tag in ("td", "th") and self._cell is not None:
+            value = " ".join("".join(self._cell).split())
+            colspan, rowspan = self._cell_spans
+            for _ in range(colspan):
+                self._append_spanned()
+                if rowspan > 1:
+                    self._row_spans[len(self._row)] = (value, rowspan - 1)
+                self._row.append(value)
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            self._append_spanned()
+            self.rows.append(self._row)
+            self.lines.append("\t".join(self._row))
+            self._row = None
+        elif tag == "table":
+            self._flush_text()
+
+    def handle_data(self, data):
+        if self._skipped_depth:
+            return
+        if self._cell is not None:
+            self._cell.append(data)
+        elif self._row is None:
+            self._text.append(data)
+
+    def close(self):
+        super().close()
+        self._flush_text()
+
+    def _append_spanned(self):
+        while len(self._row) in self._row_spans:
+            column = len(self._row)
+            value, rows_left = self._row_spans.pop(column)
+            if rows_left > 1:
+                self._row_spans[column] = (value, rows_left - 1)
+            self._row.append(value)
+
+    def _flush_text(self):
+        text = " ".join("".join(self._text).split())
+        if text:
+            self.lines.append(text)
+        self._text = []
+
+
+def format_html_text(text):
+    clean = re.sub(r"<(style|script)\b[^>]*>.*?(</\1\s*>|\Z)", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    clean = re.sub(r"<[^>]+>", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if len(clean) > 2000:
+        clean = clean[:2000] + "... (truncated)"
+    return clean
+
+
+def format_table_output(text, truncated):
+    parser = HtmlTableParser()
+    parser.feed(text)
+    parser.close()
+    if not parser.rows:
+        return format_html_text(text)
+
+    lines = []
+    length = 0
+    for line in parser.lines:
+        if length + len(line) > MAX_TABLE_TEXT_LENGTH:
+            lines.append(f"[table shortened to {len(lines)} of {len(parser.lines)} lines; --json returns the stored HTML]")
+            break
+        lines.append(line)
+        length += len(line) + 1
+    if any(cell in ELIDED_TABLE_CELLS for row in parser.rows for cell in row):
+        lines.append("[... marks rows or columns left out of the stored preview, which holds only the values shown]")
+    if truncated:
+        lines.append("[the stored output is truncated]")
+    return "\n".join(lines)
 
 
 def format_outputs(data):
@@ -2093,7 +2372,7 @@ def format_outputs(data):
 
     outputs = data.get("outputs") or []
     plot_count = 0
-    for out in outputs:
+    for index, out in enumerate(outputs):
         otype = out.get("outputType", "")
         text = out.get("text")
         if otype in ("TEXT", "LAST_EXPRESSION"):
@@ -2106,20 +2385,15 @@ def format_outputs(data):
                 parts.append(text.rstrip("\n"))
         elif otype == "TABLE":
             if text:
-                # Strip HTML tags for a rough text rendering
-                clean = re.sub(r"<[^>]+>", " ", text)
-                clean = re.sub(r"\s+", " ", clean).strip()
-                if len(clean) > 2000:
-                    clean = clean[:2000] + "... (truncated)"
-                parts.append(clean)
+                parts.append(format_table_output(text, out.get("truncated")))
+            if out.get("fullData"):
+                parts.append(f"[table output {index}: the whole table of {out.get('rowsCount', '?')} rows is stored as CSV]")
         elif otype == "HTML":
             if text:
-                clean = re.sub(r"<[^>]+>", " ", text)
-                clean = re.sub(r"\s+", " ", clean).strip()
-                if len(clean) > 2000:
-                    clean = clean[:2000] + "... (truncated)"
-                parts.append(clean)
-        elif otype in ("PLOT", "SVG", "PLOTLY", "VEGA"):
+                parts.append(format_table_output(text, out.get("truncated")))
+        elif otype == "PLOT":
+            parts.append(f"[image output {index}: {text or 'image'}]")
+        elif otype in ("SVG", "PLOTLY", "VEGA"):
             plot_count += 1
         elif text:
             parts.append(text.rstrip("\n"))
@@ -2166,6 +2440,25 @@ def wait_for_completion(session, cell_id, timeout):
     return None  # timeout
 
 
+def wait_for_run(session, run_id, timeout):
+    """Poll the run until it is no longer RUNNING or timeout."""
+    deadline = time.monotonic() + timeout
+    interval = 0.5
+
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        elapsed = time.monotonic() + timeout - deadline
+        print(f"  Waiting for run {run_id}... [{elapsed:.1f}s]", file=sys.stderr, end="\r")
+        run = get_run(session, run_id)
+        if run.get("status") != "RUNNING":
+            print(file=sys.stderr)  # clear the waiting line
+            return run
+        interval = min(interval * 2, MAX_POLL_INTERVAL)
+
+    print(file=sys.stderr)
+    return None  # timeout
+
+
 def api_wait_timeout_ms(timeout_s):
     return min(max(int(timeout_s), 0) * 1000, MAX_API_TIMEOUT_MS)
 
@@ -2177,8 +2470,10 @@ def api_wait_timeout_ms(timeout_s):
 def read_source(args_source=None):
     """Read cell source from --source flag or stdin.
 
-    --source takes priority over stdin when both are available.
+    --source takes priority over stdin when both are available; `--source -` reads stdin.
     """
+    if args_source == "-":
+        return sys.stdin.read()
     if args_source is not None:
         return args_source
     if sys.stdin.isatty():
@@ -2206,6 +2501,7 @@ def notebook_context_for_scope(scope, notebook_id, owner_id, internal_id):
 
 
 def cmd_init(args):
+    reject_env_session_command()
     scope = getattr(args, "scope", NOTEBOOK_API_SCOPE)
     access = parse_auth_access(getattr(args, "access", DEFAULT_AUTH_ACCESS.lower()))
     scheme, host, owner_id, notebook_id, parsed_workspace_id = parse_target_url(args.url, scope)
@@ -2256,6 +2552,7 @@ def cmd_init(args):
 
 
 def cmd_logout(args):
+    reject_env_session_command()
     if args.url:
         scope = getattr(args, "scope", NOTEBOOK_API_SCOPE)
         access = parse_auth_access(getattr(args, "access", DEFAULT_AUTH_ACCESS.lower()))
@@ -2263,6 +2560,11 @@ def cmd_logout(args):
         workspace_id = getattr(args, "workspace_id", None) or parsed_workspace_id
         require_scope_workspace_id(scope, workspace_id)
     else:
+        if not Path(SESSION_FILE).exists():
+            sys.exit(
+                f"No {SESSION_FILE} found in this directory, so there is no session to log out from.\n"
+                f"To delete saved credentials, run `datalore logout <url> [--scope <scope>]`."
+            )
         _scheme, host, owner_id, notebook_id, scope, workspace_id, access = load_session_identity()
     delete_credentials(credential_origin(_scheme, host), owner_id, notebook_id, scope, workspace_id, access)
     delete_session()
@@ -2283,7 +2585,7 @@ def initialize_session_with_token(
 ):
     status, body, headers = check_init_token(scheme, host, owner_id, notebook_id, api_token, scope, workspace_id, access)
     if status not in (0, 401):
-        require_matching_workspace_agent_skill_version(scope, headers)
+        require_workspace_agent_skill_version_header(scope, headers)
     if status == 401 and can_renew_keychain_token:
         print("\n  Saved API token is invalid or expired. Enter a replacement token.\n", file=sys.stderr)
         api_token = prompt_credentials(
@@ -2298,7 +2600,7 @@ def initialize_session_with_token(
         should_save_credentials = True
         status, body, headers = check_init_token(scheme, host, owner_id, notebook_id, api_token, scope, workspace_id, access)
         if status not in (0, 401):
-            require_matching_workspace_agent_skill_version(scope, headers)
+            require_workspace_agent_skill_version_header(scope, headers)
     if status == 0:
         sys.exit(f"API request failed: {body}")
     if status >= 400:
@@ -2387,6 +2689,25 @@ def save_initialized_session(scheme, host, owner_id, notebook_id, scope=NOTEBOOK
     print(f"  File:     {SESSION_FILE}")
 
 
+def print_cell(cell, include_outputs, full):
+    print(format_cell_line(cell))
+    if include_outputs:
+        status = cell.get("executionStatus")
+        if status:
+            print(f"       status: {format_status(status)} #{cell.get('executionCount', '')}")
+    if full:
+        source = cell.get("source", "") or ""
+        for line in source.split("\n"):
+            print(f"         | {line}")
+        if include_outputs:
+            output_text = format_outputs(cell)
+            if output_text:
+                print("       outputs:")
+                for line in output_text.split("\n"):
+                    print(f"         > {line}")
+        print()
+
+
 def cmd_cells(args):
     session = load_session()
     payload = {"notebookId": session.notebook_id_dict()}
@@ -2407,22 +2728,7 @@ def cmd_cells(args):
         return
 
     for cell in cells:
-        print(format_cell_line(cell))
-        if args.include_outputs:
-            status = cell.get("executionStatus")
-            if status:
-                print(f"       status: {format_status(status)} #{cell.get('executionCount', '')}")
-        if args.full:
-            source = cell.get("source", "") or ""
-            for line in source.split("\n"):
-                print(f"         | {line}")
-            if args.include_outputs:
-                output_text = format_outputs(cell)
-                if output_text:
-                    print("       outputs:")
-                    for line in output_text.split("\n"):
-                        print(f"         > {line}")
-            print()
+        print_cell(cell, args.include_outputs, args.full)
 
     if body.get("outputsTruncated"):
         print(
@@ -2588,7 +2894,11 @@ def get_cell_type(session, cell_id):
 def cmd_cell_create(args):
     session = load_session()
     stdin_used_for_json = args.data_json == "-" or args.control_json == "-"
-    source = getattr(args, "source", None) if stdin_used_for_json else read_source(getattr(args, "source", None))
+    if stdin_used_for_json and args.source == "-":
+        sys.exit("--source - cannot be used because stdin is used for JSON.")
+    # A CONTROL cell has no source, and stdin of an agent shell may be a pipe that never closes.
+    reads_source = not stdin_used_for_json and args.type != "CONTROL"
+    source = read_source(args.source) if reads_source else args.source
 
     cell_type = args.type
     can_execute = cell_type in CREATE_RUNNABLE_CELL_TYPES
@@ -2676,8 +2986,8 @@ def cmd_cell_create(args):
 
 def cmd_cell_edit(args):
     session = load_session()
-    if args.data_json == "-" and args.source is None:
-        sys.exit("--data-json - requires --source because stdin is used for JSON.")
+    if args.data_json == "-" and args.source in (None, "-"):
+        sys.exit("--data-json - requires --source with the source text because stdin is used for JSON.")
     source = read_source(getattr(args, "source", None))
 
     if source is None:
@@ -2790,6 +3100,43 @@ def cmd_cell_outputs(args):
         return
 
     print(format_outputs(body))
+
+
+def save_output_part(args, session, status, body, headers):
+    prefix = f"Failed to read the {args.output_part} of output {args.output_index} of cell {args.cell_id}"
+    if status == 0:
+        sys.exit(f"{prefix}: {body}")
+    if status >= 400:
+        message = format_api_error(prefix, status, body, headers, session)
+        if status == 404 and args.output_part == "table":
+            message += (
+                "\nThe whole table is stored only for an output listed with `[table output N: the whole table of R rows is stored as CSV]`"
+                " (Table and Chart cells). A dataframe shown by a code cell has only the preview, printed with the outputs of the cell by"
+                " `workspace report <report-id>` or `notebook cell outputs <cell-id>`."
+            )
+        sys.exit(message)
+    mime_type = headers.get("Content-Type", "").split(";")[0].strip()
+    # The cell id comes from the content of a notebook or report, so it must not choose the directory.
+    cell_name = re.sub(r"[^A-Za-z0-9_-]+", "-", args.cell_id).strip("-") or "cell"
+    path = args.output or f"{cell_name}-{args.output_index}.{OUTPUT_FILE_EXTENSIONS.get(mime_type, 'bin')}"
+    try:
+        with body, open(path, "wb") as file:
+            for chunk in body.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE_BYTES):
+                file.write(chunk)
+    except (OSError, requests.RequestException) as e:
+        sys.exit(f"{prefix}: {e}")
+
+    if args.json:
+        print_json({"path": path, "mimeType": mime_type})
+    else:
+        print(f"Saved {mime_type} to {path}")
+
+
+def cmd_cell_output_part(args):
+    session = load_session()
+    payload = {"notebookId": session.notebook_id_dict(), "cellId": args.cell_id, "outputIndex": args.output_index}
+    timeout = transfer_request_timeout()
+    save_output_part(args, session, *notebook_api_request(session, f"/cell/output/{args.output_part}", payload, raw=True, timeout=timeout))
 
 
 def cmd_cell_delete(args):
@@ -2910,21 +3257,30 @@ def cmd_workspace_info(args):
 def cmd_workspace_entries(args):
     session = load_session()
     body = workspace_api_get(session, "/entries", params={"workspaceId": session.workspace_id})
+    complete = True
+    if args.recursive:
+        body, complete = collect_workspace_tree(session, body)
 
     if args.json:
         print_json(body)
-        return
+    elif args.recursive and body:
+        print_workspace_tree(body)
+    else:
+        print_workspace_entries(body)
+    if not complete:
+        print(
+            f"Stopped after {WORKSPACE_TREE_ENTRY_LIMIT} entries: some folders are not listed in full, list them with `workspace folder-entries <folder-id>`.",
+            file=sys.stderr,
+        )
 
-    print_workspace_entries(body)
+
+def workspace_folder_entries(session, folder_id):
+    return workspace_api_get(session, "/folder-entries", params={"workspaceId": session.workspace_id, "folderId": folder_id})
 
 
 def cmd_workspace_folder_entries(args):
     session = load_session()
-    body = workspace_api_get(
-        session,
-        "/folder-entries",
-        params={"workspaceId": session.workspace_id, "folderId": args.folder_id},
-    )
+    body = workspace_folder_entries(session, args.folder_id)
 
     if args.json:
         print_json(body)
@@ -2942,6 +3298,343 @@ def cmd_workspace_reports(args):
         return
 
     print_workspace_reports(body)
+
+
+def cmd_workspace_report(args):
+    session = load_session()
+    if args.workspace_report_command:
+        params = {
+            "workspaceId": session.workspace_id,
+            "entityId": args.report_id,
+            "cellId": args.cell_id,
+            "outputIndex": args.output_index,
+        }
+        endpoint = f"/report/output/{args.output_part}"
+        response = api_request(
+            session, WORKSPACES_API_PATH, endpoint, method="GET", params=params, raw=True, timeout=transfer_request_timeout(),
+        )
+        save_output_part(args, session, *response)
+        return
+
+    body = workspace_api_get(
+        session,
+        "/report",
+        params={"workspaceId": session.workspace_id, "entityId": args.report_id},
+    )
+
+    if args.json:
+        print_json(body)
+        return
+
+    print_report(body)
+
+
+def data_app_request(session, app_id, endpoint="", method="GET", params=None, text=False, stream=False, missing_ok=False, **kwargs):
+    owner_id, internal_id = parse_slash_id(app_id, "appId")
+    app_path = f"/{urllib.parse.quote(owner_id, safe='')}/{urllib.parse.quote(internal_id, safe='')}{endpoint}"
+    status, body, headers = api_request(session, DATA_APPS_API_PATH, app_path, method=method, params=params, raw=text or stream, **kwargs)
+    if status == 0:
+        sys.exit(f"Data app API request failed: {body}")
+    if status == 404 and missing_ok:
+        return None
+    if status >= 400:
+        message = format_api_error("Data app API error", status, body, headers, session)
+        if status == 403 and endpoint not in ("", "/http") and not required_scope_from_headers(headers):
+            message += (
+                "\nReading the logs or the sources of a data app, changing it and starting or stopping it require write access to"
+                " the app; changing, starting and stopping also need a token with full access. A Datalore AI agent changes the"
+                " sources of an app with the save_app tool, not with `push`."
+                " In a Datalore AI chat, ask the user for it with the request_access tool."
+            )
+        if status == 409 and endpoint == "/http":
+            app_status, app, _ = api_request(session, DATA_APPS_API_PATH, app_path[: -len(endpoint)], method="GET")
+            app_state = ((app.get("runtimeState") or {}).get("status") if app_status == 200 and isinstance(app, dict) else None)
+            if app_state == "STARTING":
+                message += (
+                    f"\nThe app is starting. Do not start it again: check `workspace app {app_id}` until the status is RUNNING"
+                    " and repeat the request."
+                )
+            elif app_state == "CRASHED":
+                message += f"\nThe app failed to start: see `workspace app {app_id}` and `workspace app {app_id} logs`."
+            else:
+                message += (
+                    f"\nThe app is not running, and this command does not start it. Tell the user; start it with"
+                    f" `workspace app {app_id} start` only when the user asks, because the app then runs for everyone it is shared with."
+                )
+        sys.exit(message)
+    return body.text if text else body
+
+
+def print_data_app(body):
+    attributes = body.get("attributes") or {}
+    state = body.get("runtimeState") or {}
+    status = state.get("status", "?")
+    if state.get("stateDescription"):
+        status += f" ({state['stateDescription']})"
+    if state.get("errorCode") is not None:
+        status += f" [error {state['errorCode']}]"
+    print(f"{body.get('name', '?')} {extract_vfs_id(body.get('id'))}")
+    print(f"  status: {status}")
+    print(f"  enabled: {'yes' if attributes.get('enabled') else 'no'}")
+    print(f"  start command: {attributes.get('startCommand') or '?'}")
+    print(f"  port: {attributes.get('httpPort', '?')}")
+    print(f"  has content: {'yes' if body.get('artifactExists') else 'no'}")
+
+
+def print_data_app_logs(logs, tail):
+    lines = logs.splitlines()
+    if not lines:
+        print("No logs.")
+        return
+    if 0 < tail < len(lines):
+        print(f"Showing the last {tail} of {len(lines)} lines; use --tail 0 for all.", file=sys.stderr)
+        lines = lines[-tail:]
+    print("\n".join(lines))
+
+
+def print_data_app_http_response(body):
+    # The status comes last: the agent's shell tool keeps only the tail of long output.
+    content_type = body.get("contentType")
+    size = body.get("bodySize", 0)
+    text = body.get("body")
+    if text:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        print()
+    elif text is None and size:
+        print(f"[{size} bytes of {content_type or 'unknown type'}, not shown as text]")
+    print(f"HTTP {body.get('status', '?')}, {content_type or 'no content type'}")
+    location = body.get("location")
+    if location:
+        hint = "redirects are not followed"
+        if urllib.parse.urlsplit(location).netloc:
+            hint += "; pass only its path to `get` or `post`"
+        print(f"Location: {location} ({hint})")
+    if body.get("truncated"):
+        print(f"The body was cut after {size} bytes.", file=sys.stderr)
+
+
+def default_data_app_dir(name):
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", name or "").strip("-").lower()[:80]
+    return f"apps/{slug or 'app'}"
+
+
+def is_safe_archive_path(path):
+    return not path.startswith("/") and "\\" not in path and all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def write_new_file(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "wb") as target:
+        shutil.copyfileobj(content, target)
+
+
+def pull_data_app(session, app_id, directory):
+    """Extract the app's sources and variables into *directory*, which must not exist or be empty; return the number of
+    files and the variable names."""
+    if directory.is_symlink() or (directory.exists() and (not directory.is_dir() or any(directory.iterdir()))):
+        sys.exit(f"{directory} exists and is not an empty directory; choose another one with --dir.")
+    # A server older than data app variables has no such endpoint.
+    listed = data_app_request(session, app_id, "/variables", missing_ok=True) or []
+    variables = {variable["key"]: variable["value"] for variable in listed}
+    response = data_app_request(session, app_id, "/sources", stream=True, timeout=transfer_request_timeout())
+    with tempfile.TemporaryFile() as archive:
+        for chunk in response.iter_content(chunk_size=1 << 20):
+            archive.write(chunk)
+        try:
+            with zipfile.ZipFile(archive) as sources:
+                entries = [entry for entry in sources.infolist() if not entry.is_dir()]
+                unsafe = next((entry.filename for entry in entries if not is_safe_archive_path(entry.filename)), None)
+                if unsafe is not None:
+                    sys.exit(f"Not extracting the sources: the path {unsafe!r} would leave {directory}.")
+                directory.mkdir(parents=True, exist_ok=True)
+                for entry in entries:
+                    with sources.open(entry) as content:
+                        write_new_file(directory / entry.filename, content)
+        except (zipfile.BadZipFile, OSError) as e:
+            sys.exit(f"Cannot extract the sources into {directory}: {e}")
+    owner_id, internal_id = parse_slash_id(app_id, "appId")
+    metadata = directory / ".datalore" / "data-app.json"
+    metadata.parent.mkdir(exist_ok=True)
+    metadata.write_text(json.dumps({"dataAppId": {"ownerId": owner_id, "id": internal_id}}))
+    (metadata.parent / "variables.json").write_text(json.dumps(variables))
+    return len(entries), list(variables)
+
+
+def pulled_data_app_id(directory):
+    """The ID of the app that `pull` copied into *directory*, if any."""
+    try:
+        app_id = json.loads((directory / ".datalore" / "data-app.json").read_text())["dataAppId"]
+        return f"{app_id['ownerId']}/{app_id['id']}"
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def is_data_app_source(name):
+    return name not in DATA_APP_EXCLUDED_NAMES
+
+
+def archive_data_app(directory, archive):
+    """Zip the sources in *directory* into the open file *archive*; return the number of files."""
+    count = 0
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as target:
+        for root, directories, names in os.walk(directory):
+            directories[:] = sorted(name for name in directories if is_data_app_source(name))
+            for name in sorted(names):
+                path = Path(root) / name
+                if is_data_app_source(name) and path.is_file() and not path.is_symlink():
+                    target.write(path, path.relative_to(directory).as_posix())
+                    count += 1
+    return count
+
+
+def update_data_app(session, app_id, fields, archive=None):
+    """Change the settings in *fields* that are not None and, with *archive*, the content of the app."""
+    # The endpoint takes a multipart form, also without a file.
+    parts = {name: (None, str(value)) for name, value in fields.items() if value is not None}
+    if archive is not None:
+        parts["file"] = ("content.zip", archive, "application/zip")
+    return data_app_request(session, app_id, method="PUT", files=parts, timeout=transfer_request_timeout())
+
+
+def archived_data_app(directory, archive):
+    """Zip the sources in *directory* into the open file *archive* and rewind it; return the number of files."""
+    if not directory.is_dir():
+        sys.exit(f"{directory} is not a directory.")
+    count = archive_data_app(directory, archive)
+    if not count:
+        sys.exit(f"{directory} has no files to upload; {', '.join(sorted(DATA_APP_EXCLUDED_NAMES))} are left out.")
+    archive.seek(0)
+    return count
+
+
+def cmd_workspace_create_app(args):
+    session = load_session()
+    require_workspace_resource_session(session, "datalore workspace create-app", "FULL")
+    params = {"workspaceId": session.workspace_id, "name": args.name}
+    if args.parent_id:
+        params["parentId"] = args.parent_id
+    # A blank command makes the server choose the command and the port by the files.
+    fields = {"startCommand": args.start_command or "", "httpPort": args.port, "enabled": "true"}
+    with tempfile.TemporaryFile() as archive:
+        count = archived_data_app(Path(args.dir), archive)
+        app_id = extract_vfs_id(workspace_api_post(session, "/data-app", params=params, error_prefix="Failed to create data app"))
+        try:
+            body = update_data_app(session, app_id, fields, archive)
+        except SystemExit:
+            # As in the Datalore UI, an app whose content could not be uploaded is not kept.
+            api_request(
+                session, WORKSPACES_API_PATH, "/trash/move", method="POST",
+                params={"workspaceId": session.workspace_id, "entityId": app_id},
+            )
+            raise
+    if args.json:
+        print_json(body)
+        return
+    print(f"Created the data app from {args.dir}, files: {count}.")
+    print_data_app(body)
+    print(f"  url: {session.scheme}://{session.host}/app/{app_id}")
+    print(f"The app is starting; check `workspace app {app_id}` until the status is RUNNING or CRASHED.")
+
+
+def cmd_workspace_app(args):
+    session = load_session()
+    if args.app_command == "logs":
+        print_data_app_logs(data_app_request(session, args.app_id, "/logs", text=True), args.tail)
+        return
+    if args.app_command in ("get", "post"):
+        if args.app_command == "get":
+            body = data_app_request(session, args.app_id, "/http", params={"path": args.path})
+        else:
+            data = Path(args.data_file).read_bytes() if args.data_file else (args.data or "").encode()
+            body = data_app_request(
+                session, args.app_id, "/http", method="POST", params={"path": args.path}, data=data, content_type=args.content_type,
+            )
+        if args.json:
+            print_json(body)
+        else:
+            print_data_app_http_response(body)
+        return
+
+    if args.app_command in ("start", "stop"):
+        body = data_app_request(session, args.app_id, f"/{args.app_command}", method="POST")
+        if args.json:
+            print_json(body)
+        else:
+            print_data_app(body)
+        return
+
+    if args.app_command == "update":
+        fields = {
+            "name": args.name,
+            "startCommand": args.start_command,
+            "httpPort": args.port,
+            "workspaceFilesAccess": args.workspace_files and args.workspace_files.upper(),
+        }
+        if all(value is None for value in fields.values()):
+            sys.exit("Nothing to change: pass --name, --start-command, --port or --workspace-files.")
+        body = update_data_app(session, args.app_id, fields)
+        if args.json:
+            print_json(body)
+        else:
+            print_data_app(body)
+        return
+
+    body = data_app_request(session, args.app_id)
+    if args.app_command == "pull":
+        attributes = body.get("attributes") or {}
+        directory = args.dir or default_data_app_dir(body.get("name"))
+        count, variables = pull_data_app(session, args.app_id, Path(directory))
+        if args.json:
+            print_json({
+                "directory": directory,
+                "files": count,
+                "startCommand": attributes.get("startCommand"),
+                "httpPort": attributes.get("httpPort"),
+                "variables": variables,
+            })
+            return
+        print(f"Copied {count} files of {body.get('name', 'the app')} into {directory}.")
+        print(f"  start command: {attributes.get('startCommand') or '?'}")
+        print(f"  port: {attributes.get('httpPort', '?')}")
+        print(f"  variables: {', '.join(variables) or 'none'} (in {directory}/.datalore/variables.json, which publish_app starts the app with)")
+        print(
+            "The resources attached to the app (variable sets, databases and so on) are not attached to the chat: a preview that needs"
+            " them works only after the user attaches them to the chat."
+        )
+        print(
+            f"Change the files there. When the user asks to apply the change to the app, run `workspace app {args.app_id} push --dir"
+            f" {directory}`; in a Datalore AI chat, run the files with publish_app with this start command and port, check the app and"
+            " call save_app."
+            " In a chat started from this app or the chat that originally saved it, save_app updates the app: only its sources,"
+            " start command and port change, it keeps its own variables and attached resources."
+            " In any other chat, save_app creates a separate app. To update the original, open AI Chat from the app's page."
+        )
+        return
+    if args.app_command == "push":
+        attributes = body.get("attributes") or {}
+        directory = Path(args.dir or default_data_app_dir(body.get("name")))
+        pulled_from = pulled_data_app_id(directory)
+        if pulled_from not in (None, args.app_id):
+            sys.exit(f"{directory} holds the sources of the data app {pulled_from}, not of {args.app_id}.")
+        fields = {
+            "startCommand": args.start_command or attributes.get("startCommand"),
+            "httpPort": args.port or attributes.get("httpPort"),
+        }
+        with tempfile.TemporaryFile() as archive:
+            count = archived_data_app(directory, archive)
+            body = update_data_app(session, args.app_id, fields, archive)
+        if args.json:
+            print_json(body)
+            return
+        print(f"Replaced the sources of {body.get('name', 'the app')} with {directory}, files: {count}.")
+        print_data_app(body)
+        if (body.get("attributes") or {}).get("enabled"):
+            print(f"The app is restarting; check `workspace app {args.app_id}` until the status is RUNNING or CRASHED.")
+        return
+    if args.json:
+        print_json(body)
+    else:
+        print_data_app(body)
 
 
 def cmd_workspace_file(args):
@@ -3017,7 +3710,10 @@ def cmd_workspace_mkdir(args):
 def cmd_workspace_create_notebook(args):
     session = load_session()
     require_workspace_resource_session(session, "datalore workspace create-notebook", "CREATE")
-    params = {"workspaceId": session.workspace_id, "name": args.name, "language": args.language.upper()}
+    language = args.language.upper()
+    if language == "R":
+        language = "IR"
+    params = {"workspaceId": session.workspace_id, "name": args.name, "language": language}
     if args.parent_id:
         params["parentId"] = args.parent_id
     body = workspace_api_post(session, "/notebook", params=params, error_prefix="Failed to create notebook")
@@ -3467,6 +4163,282 @@ def cmd_agent_stop(args):
     print("Agent stopped.")
 
 
+# -- Runs and schedules --------------------------------------------------- #
+
+def run_api_request(session, endpoint, *, method, payload=None, params=None, error_prefix, not_found=None):
+    status, body, headers = api_request(session, RUN_API_PATH, endpoint, method=method, payload=payload, params=params)
+    if status == 404 and not_found:
+        sys.exit(not_found)
+    return api_expect_success(error_prefix, session, status, body, headers)
+
+
+def run_api_list(session, endpoint, what):
+    return run_api_request(
+        session,
+        endpoint,
+        method="GET",
+        params={"notebookId": session.notebook_id_string()},
+        error_prefix=f"Failed to list {what}",
+        not_found="Notebook not found or not accessible with this session.",
+    )
+
+
+def run_endpoint(run_id):
+    return "/" + urllib.parse.quote(run_id, safe="")
+
+
+def schedule_endpoint(schedule_id):
+    return "/schedules/" + urllib.parse.quote(schedule_id, safe="")
+
+
+def get_run(session, run_id):
+    """Get a run of the session's notebook. The API finds a run by its ID alone, so a run of another notebook is refused here."""
+    run = run_api_request(
+        session,
+        run_endpoint(run_id),
+        method="GET",
+        error_prefix=f"Failed to get run {run_id}",
+        not_found=f"Run {run_id} not found or not accessible with this session.",
+    )
+    if run.get("notebookId") != session.notebook_id_string():
+        sys.exit(
+            f"Run {run_id} belongs to notebook {run.get('notebookId')}, not to {session.notebook_id_string()}. "
+            "Pass its notebook in --notebook-id."
+        )
+    return run
+
+
+def require_schedule_of_notebook(session, schedule_id):
+    """The API finds a schedule by its ID alone, so make sure it is a schedule of the session's notebook before changing it."""
+    schedules = run_api_list(session, "/schedules", "schedules")
+    if not any(schedule.get("scheduleId") == schedule_id for schedule in schedules):
+        sys.exit(f"Schedule {schedule_id} not found in notebook {session.notebook_id_string()}.")
+
+
+def format_epoch_millis(epoch_millis):
+    try:
+        return datetime.datetime.fromtimestamp(int(epoch_millis) / 1000, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    except (TypeError, ValueError):
+        return str(epoch_millis)
+
+
+def run_result(run):
+    if run.get("status") == "COMPLETED":
+        return "SUCCESS" if run.get("success") else "FAILED"
+    return run.get("status", "?")
+
+
+def format_run(run):
+    lines = [
+        f"Run {run.get('runId', '?')}: {run_result(run)}",
+        f"  Notebook:    {run.get('notebookId', '?')}",
+        f"  Started:     {format_epoch_millis(run.get('startTime'))}",
+    ]
+    if run.get("endTime"):
+        lines.append(f"  Ended:       {format_epoch_millis(run.get('endTime'))}")
+    if run.get("statusDescription"):
+        lines.append(f"  Description: {run['statusDescription']}")
+    if run.get("runConfigurationId"):
+        lines.append(f"  Schedule:    {run['runConfigurationId']}")
+    lines.append(f"  Update report: {run.get('updateReport', '?')}")
+    for parameter in run.get("parameters") or []:
+        lines.append(f"  Parameter:   {parameter.get('name', '?')}={parameter.get('value', '')}")
+    if run.get("baseArtifactsPath"):
+        lines.append(f"  Artifacts folder: {run['baseArtifactsPath']}")
+    for artifact in run.get("artifacts") or []:
+        main_result = " (main result)" if artifact.get("isMainResult") else ""
+        lines.append(f"  Artifact:    {artifact.get('path', '?')}{main_result}")
+    return "\n".join(lines)
+
+
+def print_run_and_exit(args, run):
+    if args.json:
+        print_json(run)
+    else:
+        print(format_run(run))
+    if run.get("status") != "RUNNING" and not run.get("success"):
+        sys.exit(1)
+
+
+def wait_for_run_and_exit(args, session, run_id):
+    run = wait_for_run(session, run_id, args.timeout)
+    if run is None:
+        print(f"Timeout waiting for run {run_id}. Check it later with `datalore notebook run status {run_id}`.", file=sys.stderr)
+        sys.exit(2)
+    print_run_and_exit(args, run)
+
+
+def run_parameters(values):
+    return [{"name": name, "value": value} for name, value in parse_key_value_arguments(values, "--param").items()]
+
+
+def cmd_runs(args):
+    session = load_session()
+    require_notebook_resource_session(session, "datalore notebook runs")
+    runs = run_api_list(session, "/runs", "runs")
+    if args.json:
+        print_json(runs)
+        return
+    if not runs:
+        print("No runs.")
+        return
+    for run in reversed(runs):
+        schedule = f"schedule {run['runConfigurationId']}" if run.get("runConfigurationId") else "manual"
+        description = f"  {run['statusDescription']}" if run.get("statusDescription") else ""
+        print(f"{run.get('runId', '?')}  {format_epoch_millis(run.get('startTime'))}  {run_result(run):8}  {schedule}{description}")
+
+
+def cmd_run_start(args):
+    session = load_session()
+    require_notebook_resource_session(session, "datalore notebook run start", required_access="CREATE")
+    payload = {
+        "notebookId": session.notebook_id_string(),
+        "updateReport": "on success" if args.update_report else "never",
+    }
+    parameters = run_parameters(args.param)
+    if parameters:
+        payload["parameters"] = parameters
+
+    body = run_api_request(session, "/notebook", method="POST", payload=payload, error_prefix="Failed to start run")
+    run_id = body.get("runId") if isinstance(body, dict) else None
+    if not run_id:
+        sys.exit("Run API did not return a run ID.")
+
+    if args.wait:
+        print(f"Started run {run_id}", file=sys.stderr)
+        wait_for_run_and_exit(args, session, run_id)
+        return
+    if args.json:
+        print_json(body)
+        return
+    print(f"Started run {run_id}")
+    print(f"Check it with `datalore notebook run status {run_id}`.")
+
+
+def cmd_run_status(args):
+    session = load_session()
+    require_notebook_resource_session(session, "datalore notebook run status")
+    run = get_run(session, args.run_id)
+    if args.wait and run.get("status") == "RUNNING":
+        wait_for_run_and_exit(args, session, args.run_id)
+        return
+    print_run_and_exit(args, run)
+
+
+def cmd_run_delete(args):
+    session = load_session()
+    require_notebook_resource_session(session, "datalore notebook run delete", required_access="CREATE")
+    get_run(session, args.run_id)
+    run_api_request(
+        session,
+        run_endpoint(args.run_id),
+        method="DELETE",
+        error_prefix=f"Failed to delete run {args.run_id}",
+        not_found=f"Run {args.run_id} not found or not accessible with this session.",
+    )
+    if args.json:
+        print_json({"deleted": True, "runId": args.run_id})
+        return
+    print(f"Deleted run {args.run_id} with its artifact files.")
+
+
+def format_schedule(schedule):
+    state = "enabled" if schedule.get("enabled") else "disabled"
+    name = f" {schedule['name']}" if schedule.get("name") else ""
+    lines = [
+        f"Schedule {schedule.get('scheduleId', '?')}{name}: {state}",
+        f"  Cron:        {schedule.get('schedule', '-')} ({schedule.get('timezone', 'UTC')})",
+    ]
+    if schedule.get("nextRunTime"):
+        lines.append(f"  Next run:    {format_epoch_millis(schedule['nextRunTime'])}")
+    lines.append(f"  Update report: {schedule.get('updateReport', '?')}")
+    for parameter in schedule.get("parameters") or []:
+        lines.append(f"  Parameter:   {parameter.get('name', '?')}={parameter.get('value', '')}")
+    if schedule.get("lastRunId"):
+        lines.append(f"  Last run:    {schedule['lastRunId']}")
+    return "\n".join(lines)
+
+
+def print_schedule(args, schedule):
+    if args.json:
+        print_json(schedule)
+    else:
+        print(format_schedule(schedule))
+
+
+def schedule_payload(args):
+    payload = {}
+    if args.cron is not None:
+        payload["schedule"] = args.cron
+    if args.name is not None:
+        payload["name"] = args.name
+    if args.timezone is not None:
+        payload["timezone"] = args.timezone
+    if args.update_report is not None:
+        payload["updateReport"] = "on success" if args.update_report else "never"
+    if args.param:
+        payload["parameters"] = run_parameters(args.param)
+    return payload
+
+
+def cmd_schedules(args):
+    session = load_session()
+    require_notebook_resource_session(session, "datalore notebook schedules")
+    schedules = run_api_list(session, "/schedules", "schedules")
+    if args.json:
+        print_json(schedules)
+        return
+    if not schedules:
+        print("No schedules.")
+        return
+    print("\n".join(format_schedule(schedule) for schedule in schedules))
+
+
+def cmd_schedule_create(args):
+    session = load_session()
+    require_notebook_resource_session(session, "datalore notebook schedule create", required_access="CREATE")
+    payload = {"notebookId": session.notebook_id_string(), **schedule_payload(args)}
+    schedule = run_api_request(session, "/schedules", method="POST", payload=payload, error_prefix="Failed to create schedule")
+    print_schedule(args, schedule)
+
+
+def cmd_schedule_update(args):
+    session = load_session()
+    require_notebook_resource_session(session, "datalore notebook schedule update", required_access="CREATE")
+    payload = schedule_payload(args)
+    if args.enabled is not None:
+        payload["enabled"] = args.enabled
+    if not payload:
+        sys.exit("Nothing to update: pass at least one option, see `datalore notebook schedule update --help`.")
+    require_schedule_of_notebook(session, args.schedule_id)
+    schedule = run_api_request(
+        session,
+        schedule_endpoint(args.schedule_id),
+        method="POST",
+        payload=payload,
+        error_prefix=f"Failed to update schedule {args.schedule_id}",
+        not_found=f"Schedule {args.schedule_id} not found or not accessible with this session.",
+    )
+    print_schedule(args, schedule)
+
+
+def cmd_schedule_delete(args):
+    session = load_session()
+    require_notebook_resource_session(session, "datalore notebook schedule delete", required_access="CREATE")
+    require_schedule_of_notebook(session, args.schedule_id)
+    run_api_request(
+        session,
+        schedule_endpoint(args.schedule_id),
+        method="DELETE",
+        error_prefix=f"Failed to delete schedule {args.schedule_id}",
+        not_found=f"Schedule {args.schedule_id} not found or not accessible with this session.",
+    )
+    if args.json:
+        print_json({"deleted": True, "scheduleId": args.schedule_id})
+        return
+    print(f"Deleted schedule {args.schedule_id}.")
+
+
 # --------------------------------------------------------------------------- #
 # Argument parser
 # --------------------------------------------------------------------------- #
@@ -3481,12 +4453,14 @@ def _add_resource_subparser(sub, resource_type, help_text):
 
     p = res_sub.add_parser("get", help="Get a resource by ID")
     p.add_argument("resource_id", help="Resource UUID")
+    p.add_argument("--description", action="store_true", help="Print only the description, not the whole resource")
 
     if resource_type == "databases":
         p = res_sub.add_parser("drivers", help="List available database drivers")
         add_inheritable_json_flag(p)
 
     p = res_sub.add_parser("create", help="Create a new resource")
+    p.add_argument("--description", default="", help="Plain-text description")
     if resource_type == "databases":
         p.add_argument("--name", required=True, help="Display name")
         p.add_argument("--driver-id", required=True, help="Driver ID")
@@ -3547,11 +4521,11 @@ def _add_resource_subparser(sub, resource_type, help_text):
         create_mode.add_argument("--generate", choices=["rsa", "ed25519"],
                                  help="Generate a new SSH key pair")
     else:
-        p.add_argument("resource_json", help="Resource JSON (string or file path)")
+        p.add_argument("resource_json", help="Resource JSON object, @file, or '-' from stdin")
     add_inheritable_json_flag(p)
 
     p = res_sub.add_parser("update", help="Update an existing resource")
-    p.add_argument("resource_json", help="Resource JSON with ID (string or file path)")
+    p.add_argument("resource_json", help="Resource JSON object with ID, @file, or '-' from stdin")
     add_inheritable_json_flag(p)
 
     p = res_sub.add_parser("delete", help="Delete a resource")
@@ -3628,6 +4602,13 @@ def _add_notebook_resource_attachment_subparser(sub, resource_type, help_text):
         add_inheritable_json_flag(p)
 
 
+def add_output_part_arguments(parser, output_part):
+    parser.set_defaults(output_part=output_part)
+    parser.add_argument("cell_id", help="Cell ID")
+    parser.add_argument("output_index", type=int, help=f"Index from the '[{output_part} output N: ...]' line of the cell outputs")
+    parser.add_argument("-o", "--output", help="File to write (default: <cell-id>-<output-index>.<ext> in the current directory)")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="datalore",
@@ -3693,8 +4674,73 @@ def build_parser():
     workspace_sub = p_workspace.add_subparsers(dest="workspace_command")
 
     workspace_sub.add_parser("info", help="Show current workspace metadata")
-    workspace_sub.add_parser("entries", help="List direct entries of the current workspace")
+    p = workspace_sub.add_parser("entries", help="List entries of the current workspace")
+    p.add_argument(
+        "--recursive",
+        action="store_true",
+        help=f"List the whole tree, folder contents indented under each folder (at most {WORKSPACE_TREE_ENTRY_LIMIT} entries)",
+    )
     workspace_sub.add_parser("reports", help="List all reports in the current workspace")
+    p = workspace_sub.add_parser("report", help="Show a report as its viewers see it: cells and stored outputs")
+    p.add_argument("report_id", help="Report ID (<ownerId>/<reportId>)")
+    workspace_report_sub = p.add_subparsers(dest="workspace_report_command")
+    p = workspace_report_sub.add_parser("image", help="Save the image of a PLOT output of a report cell")
+    add_output_part_arguments(p, "image")
+    p = workspace_report_sub.add_parser("table", help="Save the whole stored table of a TABLE output of a report cell as CSV")
+    add_output_part_arguments(p, "table")
+    p_app = workspace_sub.add_parser("app", help="Show a data app's status, logs, or a page of the running app")
+    p_app.add_argument("app_id", help="Data app ID (<ownerId>/<appId>)")
+    app_sub = p_app.add_subparsers(dest="app_command")
+    p = app_sub.add_parser("logs", help="Show the app logs; requires write access to the app")
+    p.add_argument("--tail", type=int, default=200, help="Show the last N lines, 0 for all (default: 200)")
+    p = app_sub.add_parser(
+        "get",
+        help="GET a page or endpoint of the running app as a viewer sees it, without cookies; read access is enough,"
+             " the app must be running, redirects are not followed",
+    )
+    p.add_argument("path", nargs="?", default="/", help="Path on the app with an optional query, such as '/api/data?x=1' (default: /)")
+    p = app_sub.add_parser(
+        "post",
+        help="POST a body to an endpoint of the running app as a viewer, without cookies; read access is enough, the app must"
+             " be running, redirects are not followed",
+    )
+    p.add_argument("path", help="Path on the app with an optional query, such as '/api/query'")
+    body_group = p.add_mutually_exclusive_group()
+    body_group.add_argument("--data", help="Request body as text")
+    body_group.add_argument("--data-file", help="File with the request body")
+    p.add_argument("--content-type", default="application/json", help="Content type of the body (default: application/json)")
+    p = app_sub.add_parser(
+        "pull",
+        help="Copy the app's sources, and its variables into .datalore/variables.json, into a new directory; in an AI chat"
+             " started from the app, saving that directory as a data app updates the app; requires write access to the app",
+    )
+    p.add_argument("--dir", help="Directory to create, empty or missing (default: apps/<app name>)")
+    app_sub.add_parser(
+        "start",
+        help="Start the app, or restart it when it is running, which disconnects its viewers; returns at once, check the status"
+             " with `workspace app <app-id>`; requires write access to the app",
+    )
+    app_sub.add_parser("stop", help="Stop the app for all its viewers; requires write access to the app")
+    p = app_sub.add_parser(
+        "push",
+        help="Replace the app's sources with the files of a directory and restart the app when it is running; requires write"
+             " access to the app",
+    )
+    p.add_argument("--dir", help="Directory with the sources (default: apps/<app name>, where `pull` copies them)")
+    p.add_argument("--start-command", help="New start command (default: unchanged)")
+    p.add_argument("--port", type=int, help="New port the app listens on (default: unchanged)")
+    p = app_sub.add_parser(
+        "update",
+        help="Change the app's settings; a running app is restarted unless only the name changes; requires write access to the app",
+    )
+    p.add_argument("--name", help="New name")
+    p.add_argument("--start-command", help="New start command")
+    p.add_argument("--port", type=int, help="New port the app listens on")
+    p.add_argument(
+        "--workspace-files",
+        choices=["none", "read", "write"],
+        help="Access of the app to the files of its workspace, at most your own access to the workspace",
+    )
     p = workspace_sub.add_parser("file", help="Show file/notebook metadata")
     p.add_argument("entity_id", help="Entity ID (<ownerId>/<entityId>)")
     p = workspace_sub.add_parser("breadcrumbs", help="Show breadcrumbs for an entity")
@@ -3709,7 +4755,13 @@ def build_parser():
     p = workspace_sub.add_parser("create-notebook", help="Create a notebook in the current workspace")
     p.add_argument("name", help="Notebook name")
     p.add_argument("--parent", dest="parent_id", help="Parent folder ID (<ownerId>/<folderId>)")
-    p.add_argument("--language", default="python", help="Notebook language (default: python)")
+    p.add_argument("--language", default="python", help="Notebook language, e.g. python, r, kotlin, or scala. Defaults to python.")
+    p = workspace_sub.add_parser("create-app", help="Create a data app from a directory with its sources and start it")
+    p.add_argument("name", help="Data app name")
+    p.add_argument("--dir", required=True, help="Directory with the sources; .venv, node_modules and .git are left out")
+    p.add_argument("--parent", dest="parent_id", help="Parent folder ID (<ownerId>/<folderId>)")
+    p.add_argument("--start-command", help="Start command (default: chosen by the files, such as `streamlit run app.py`)")
+    p.add_argument("--port", type=int, help="Port the app listens on (default: chosen with the command, 8000 for --start-command)")
     p = workspace_sub.add_parser("rename", help="Rename a notebook or folder")
     p.add_argument("entity_id", help="Entity ID (<ownerId>/<entityId>)")
     p.add_argument("name", help="New name")
@@ -3779,7 +4831,7 @@ def build_parser():
     p.add_argument("cell_id", help="Cell ID")
 
     # cell create
-    p = cell_sub.add_parser("create", help="Create cell (source from stdin)")
+    p = cell_sub.add_parser("create", help="Create cell (source from stdin or --source)")
     p.add_argument("--type", default="CODE", choices=["CODE", "MARKDOWN", "SQL", "CONTROL"],
                    help="Cell type (default: CODE)")
     p.add_argument("--language", default="python",
@@ -3793,7 +4845,7 @@ def build_parser():
                    help="Cell data JSON object, or @file, for advanced cell metadata")
     p.add_argument("--control-json", dest="control_json",
                    help="Control JSON object, @file, or '-' for CONTROL cells")
-    p.add_argument("--source", dest="source", help="Cell source (alternative to stdin)")
+    p.add_argument("--source", dest="source", help="Cell source, or '-' to read it from stdin (the default when stdin is piped; not for CONTROL)")
     p.add_argument("--run", action="store_true", help="Execute after creation")
     p.add_argument("--wait", action="store_true",
                    help="For CODE, SQL, and CONTROL cells, run after creation and wait for completion")
@@ -3801,9 +4853,9 @@ def build_parser():
                    help=f"Max wait seconds (default: {DEFAULT_TIMEOUT})")
 
     # cell edit
-    p = cell_sub.add_parser("edit", help="Edit cell (new source from stdin)")
+    p = cell_sub.add_parser("edit", help="Edit cell (new source from stdin or --source)")
     p.add_argument("cell_id", help="Cell ID")
-    p.add_argument("--source", dest="source", help="New source (alternative to stdin)")
+    p.add_argument("--source", dest="source", help="New source, or '-' to read it from stdin (the default when stdin is piped)")
     p.add_argument("--database-id", dest="database_id", help="Database ID for SQL cells")
     p.add_argument("--variable", dest="variable_name",
                    help="DataFrame variable name for SQL cells")
@@ -3825,6 +4877,14 @@ def build_parser():
     # cell outputs
     p = cell_sub.add_parser("outputs", help="Get cell outputs")
     p.add_argument("cell_id", help="Cell ID")
+
+    # cell image
+    p = cell_sub.add_parser("image", help="Save the image of a PLOT output")
+    add_output_part_arguments(p, "image")
+
+    # cell table
+    p = cell_sub.add_parser("table", help="Save the whole stored table of a TABLE output as CSV")
+    add_output_part_arguments(p, "table")
 
     # cell delete
     p = cell_sub.add_parser("delete", help="Delete a cell")
@@ -4014,6 +5074,60 @@ def build_parser():
     p.add_argument("line", type=int, help="1-based line")
     p.add_argument("column", type=int, help="1-based column")
 
+    # -- runs ---------------------------------------------------------------- #
+    notebook_sub.add_parser("runs", help="List the runs of the whole notebook, manual and scheduled, newest first")
+    p_run = notebook_sub.add_parser("run", help="Runs of the whole notebook")
+    run_sub = p_run.add_subparsers(dest="run_command")
+
+    p = run_sub.add_parser("start", help="Start a run of the whole notebook and print its run ID")
+    p.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
+                   help="Value of a notebook parameter, the variable of a single-value control; repeatable")
+    p.add_argument("--update-report", action="store_true", help="Update the published report when the run succeeds")
+    p.add_argument("--wait", action="store_true", help="Wait until the run is no longer RUNNING")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help=f"Max wait seconds (default: {DEFAULT_TIMEOUT})")
+
+    p = run_sub.add_parser("status", help="Show the status, parameters and artifacts of a run")
+    p.add_argument("run_id", help="Run ID")
+    p.add_argument("--wait", action="store_true", help="Wait until the run is no longer RUNNING")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help=f"Max wait seconds (default: {DEFAULT_TIMEOUT})")
+
+    run_delete_help = "Stop a run if it is running and delete its record and artifact files"
+    p = run_sub.add_parser("delete", help=run_delete_help, description=run_delete_help)
+    p.add_argument("run_id", help="Run ID")
+
+    # -- schedules ----------------------------------------------------------- #
+    notebook_sub.add_parser("schedules", help="List the schedules of the notebook")
+    p_schedule = notebook_sub.add_parser("schedule", help="Schedules that run the whole notebook")
+    schedule_sub = p_schedule.add_subparsers(dest="schedule_command")
+
+    def add_schedule_options(p, create):
+        p.add_argument("--cron", required=create, metavar="EXPRESSION",
+                       help='Cron expression of 5 fields: minute, hour, day of month, month, day of week, for example, "0 9 * * 1-5"')
+        p.add_argument("--name", help="Schedule name")
+        p.add_argument("--timezone", help="Time zone of the cron expression, for example, Europe/Berlin (default on create: UTC)")
+        p.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
+                       help="Value of a notebook parameter, the variable of a single-value control; repeatable"
+                            + ("" if create else ". Replaces all parameters of the schedule"))
+
+    update_report_help = "Update the published report when a run succeeds"
+    p = schedule_sub.add_parser("create", help="Run the whole notebook on a schedule")
+    add_schedule_options(p, create=True)
+    p.add_argument("--update-report", action="store_true", default=None, help=update_report_help)
+
+    schedule_update_help = "Change a schedule; options that are not given keep their values"
+    p = schedule_sub.add_parser("update", help=schedule_update_help, description=schedule_update_help)
+    p.add_argument("schedule_id", help="Schedule ID")
+    add_schedule_options(p, create=False)
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--update-report", action="store_true", default=None, help=update_report_help)
+    group.add_argument("--no-update-report", dest="update_report", action="store_false", help="Stop updating the published report")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--enable", dest="enabled", action="store_true", default=None, help="Switch the schedule on")
+    group.add_argument("--disable", dest="enabled", action="store_false", help="Switch the schedule off; it stays in the list")
+
+    p = schedule_sub.add_parser("delete", help="Delete a schedule")
+    p.add_argument("schedule_id", help="Schedule ID")
+
     return parser
 
 
@@ -4033,6 +5147,8 @@ CELL_COMMAND_MAP = {
     "edit": cmd_cell_edit,
     "run": cmd_cell_run,
     "outputs": cmd_cell_outputs,
+    "image": cmd_cell_output_part,
+    "table": cmd_cell_output_part,
     "delete": cmd_cell_delete,
     "update-control": cmd_cell_update_control,
 }
@@ -4066,16 +5182,31 @@ WORKSHEET_COMMAND_MAP = {
     "create": cmd_worksheet_create,
 }
 
+RUN_COMMAND_MAP = {
+    "start": cmd_run_start,
+    "status": cmd_run_status,
+    "delete": cmd_run_delete,
+}
+
+SCHEDULE_COMMAND_MAP = {
+    "create": cmd_schedule_create,
+    "update": cmd_schedule_update,
+    "delete": cmd_schedule_delete,
+}
+
 WORKSPACE_COMMAND_MAP = {
     "info": cmd_workspace_info,
     "entries": cmd_workspace_entries,
     "reports": cmd_workspace_reports,
+    "report": cmd_workspace_report,
+    "app": cmd_workspace_app,
     "file": cmd_workspace_file,
     "breadcrumbs": cmd_workspace_breadcrumbs,
     "folder": cmd_workspace_folder,
     "folder-entries": cmd_workspace_folder_entries,
     "mkdir": cmd_workspace_mkdir,
     "create-notebook": cmd_workspace_create_notebook,
+    "create-app": cmd_workspace_create_app,
     "rename": cmd_workspace_rename,
     "move": cmd_workspace_move,
     "move-to-trash": cmd_workspace_move_to_trash,
@@ -4125,6 +5256,13 @@ def cmd_resource_get(args):
     require_workspace_resource_session(session, f"{workspace_resource_command_prefix(args.resource_type)} get", "READ")
     resource_type = args.resource_type
     body = resource_api_post(session, resource_type, "/get", payload=args.resource_id)
+    if args.description:
+        description = body.get("description", "")
+        if getattr(args, "json", False):
+            print_json({"description": description})
+        else:
+            print(description)
+        return
     print_json(body)
 
 
@@ -4412,7 +5550,8 @@ NOTEBOOK_RESOURCE_COMMAND_MAP = {
 
 def main():
     global NOTEBOOK_ID_OVERRIDE, WORKSPACE_ID_OVERRIDE, VERBOSE
-    preflight_keyring_access()
+    if not get_env_api_token():
+        preflight_keyring_access()
     parser = build_parser()
     args = parser.parse_args()
 
@@ -4550,6 +5689,24 @@ def main():
                 handler(args)
             else:
                 sys.exit(f"Unknown notebook worksheet command: {args.worksheet_command}")
+            return
+        if args.notebook_command == "runs":
+            cmd_runs(args)
+            return
+        if args.notebook_command == "run":
+            if not args.run_command:
+                parser.parse_args(["notebook", "run", "--help"])
+                return
+            RUN_COMMAND_MAP[args.run_command](args)
+            return
+        if args.notebook_command == "schedules":
+            cmd_schedules(args)
+            return
+        if args.notebook_command == "schedule":
+            if not args.schedule_command:
+                parser.parse_args(["notebook", "schedule", "--help"])
+                return
+            SCHEDULE_COMMAND_MAP[args.schedule_command](args)
             return
         if args.notebook_command == "report":
             if not args.report_command:

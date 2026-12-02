@@ -30,6 +30,7 @@ All operations use `POST` method with JSON body.
 {
   "id": "string (UUID)",
   "name": "string",
+  "description": "string (plain-text documentation written by users; may be empty)",
   "variables": [
     {
       "key": "string",
