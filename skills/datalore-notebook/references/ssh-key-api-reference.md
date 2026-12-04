@@ -37,6 +37,7 @@ All resource operations use `POST` with JSON body. The base path is `/api/ssh-ke
 {
   "id": "string (UUID)",
   "name": "string",
+  "description": "string (plain-text documentation written by users; may be empty)",
   "privateKey": "string (hidden in GET responses)",
   "publicKey": "string (SSH public key)",
   "md5Fingerprint": "string",

@@ -30,6 +30,7 @@ All resource operations use `POST` with JSON body. The base path is `/api/dataso
 {
   "id": "string (UUID)",
   "name": "string",
+  "description": "string (plain-text documentation written by users; may be empty)",
   "kind": "string (datasource type, e.g. 's3', 'gcs', 'azure-blob')",
   "fields": {
     "field_name_1": "string | null",
