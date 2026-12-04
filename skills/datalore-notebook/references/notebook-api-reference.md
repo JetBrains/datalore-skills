@@ -14,6 +14,12 @@ Every request requires a `notebookId` object: `{"ownerId": "...", "id": "..."}` 
 | `MARKDOWN` | `{}`                                           | No additional data                                                                    |
 | `SQL`      | `{"databaseId": "...", "variableName": "..."}` | Native SQL against attached DB; result becomes a DataFrame                            |
 | `CONTROL`  | `{"control": {...}}`                           | Interactive widgets — exactly one control per cell. See "Control cell payloads" below |
+| `TABLE`    | `{"source": "df", "variableName": "df_view"}`  | Table cell over a dataframe variable or a file; `variableName` holds the shown table  |
+| `CHART`    | `{"dataframe": "df"}`                          | Chart cell; its output is the table behind the chart, the picture is drawn in the UI  |
+| `METRIC`   | `{"label": "Total", "variable": "total"}`      | Metric cell; its `METRIC` output holds the value and its change                       |
+
+`TABLE`, `CHART` and `METRIC` cells have no `source` and are set up in the notebook editor: the API lists them, returns their outputs
+and runs them, but does not create or edit them (`POST /cell/create` answers `400`).
 
 ## Control cell payloads
 
@@ -57,9 +63,22 @@ dropdowns.
 
 ## Output types
 
-`TEXT`, `HTML`, `TABLE`, `MARKDOWN`, `SVG`, `LATEX`, `PLOTLY`, `VEGA`, `PLOT`, `LAST_EXPRESSION`, `TSV`
+`TEXT`, `HTML`, `TABLE`, `MARKDOWN`, `SVG`, `LATEX`, `PLOTLY`, `VEGA`, `PLOT`, `LAST_EXPRESSION`, `TSV`, `METRIC`, `CONTROL_STATE`
 
-The `text` field is `null` for binary-only types like `PLOT`. Outputs longer than 100,000 characters are truncated (`"truncated": true`).
+Outputs longer than 100,000 characters are truncated (`"truncated": true`). `PLOTLY` and `VEGA` `text` is the chart config as JSON;
+for a notebook the `PLOTLY` `text` is `null`.
+`PLOT` is a raster image: `text` holds its type and size, such as `image/png 640x480`, and `POST /cell/output/image` returns the image.
+
+| Type                   | `text`                                                                                                   |
+|------------------------|----------------------------------------------------------------------------------------------------------|
+| `METRIC`               | Value of a metric cell, then its change: `1234; 112% of its previous value`, `1234; 1.5 times last_year` |
+| `CONTROL_STATE`        | Current value of a control: `variable = value` for a dropdown, `5 (from 0 to 10, step 1)` for a slider   |
+
+`TABLE` `text` is the stored HTML preview of the table, not the full data: pandas, for example, keeps only the first and last rows of a
+frame longer than `display.max_rows`, with `...` in between. The interactive table in the notebook can show more. A `TABLE` output
+also has `rowsCount` and `columnsCount` of the whole table and `fullData`: when it is `true`, the whole table is stored and
+`POST /cell/output/table` returns it as CSV. Datalore stores it for Table and Chart cells, up to 100,000 rows; for a dataframe shown
+by a code cell only the preview exists, so read more of it with code.
 
 ## Execution statuses
 
@@ -85,6 +104,14 @@ Returned by `/kernel/status` and `/kernel/restart`:
 
 Note: transient kernel-lifecycle states (booting after restart, dead after crash) are not currently distinguished — they manifest as `READY` briefly,
 or as a failing `/cell/run` with a non-`VALID` status.
+
+## Kernel lifetime
+
+A call that runs cells (`/cell/run`, `/cells/run`, `run: true` of `/cell/create`, `/cell/edit` and `/cell/controls/update`), reads cell
+outputs with a Full access token of a user who can edit the notebook (`/cell/outputs`, `/cell/output/image`, `/cell/output/table`), or uses
+`/kernel/...` keeps a running kernel
+alive for 5 minutes, as an open notebook editor does. It never starts a kernel by itself. After 5 minutes without such calls the kernel
+stops, unless an editor is open or the notebook has background computation switched on.
 
 ## Timing
 
@@ -400,6 +427,34 @@ Returns detailed execution outputs. Use for polling long-running cells.
 
 `stdout`, `stderr`, `errorTraceback` are truncated to 10,000 chars. Boolean flags `stdoutTruncated`, `stderrTruncated`, `errorTracebackTruncated`
 indicate when this happens.
+
+---
+
+## `POST /cell/output/image` — Get the image of a cell output
+
+Returns the bytes of a `PLOT` output with its `Content-Type` (`image/png`, `image/jpeg` or `image/gif`). The CLI command
+`notebook cell image <cell-id> <output-index> [-o FILE]` saves it to a file, by default `<cell-id>-<output-index>.<ext>`; open that file to
+look at the chart.
+
+**Request:**
+
+| Field         | Type   | Required | Description                                                  |
+|---------------|--------|----------|--------------------------------------------------------------|
+| `notebookId`  | object | yes      | Notebook identifier                                          |
+| `cellId`      | string | yes      | Cell ID                                                      |
+| `outputIndex` | number | yes      | Zero-based position of the output in the cell's `outputs`    |
+
+Returns `404` when the cell does not exist or the output at that position is not a `PLOT`.
+
+---
+
+## `POST /cell/output/table` — Get the whole table of a cell output
+
+Returns the stored table of a `TABLE` output with `fullData: true` as `text/csv`: a header row with the column names, then the rows.
+The request is the same as for `POST /cell/output/image`. The CLI command `notebook cell table <cell-id> <output-index> [-o FILE]`
+saves it to a file, by default `<cell-id>-<output-index>.csv`.
+
+Returns `404` when the cell does not exist or the output at that position has no stored table.
 
 ---
 
