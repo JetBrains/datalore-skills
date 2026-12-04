@@ -29,6 +29,7 @@ All resource operations use `POST` with JSON body. The base path is `/api/git-re
 {
   "id": "string (UUID)",
   "name": "string",
+  "description": "string (plain-text documentation written by users; may be empty)",
   "url": "string (Git URL, e.g. 'git+ssh://git@github.com/org/repo.git')",
   "sshKeyId": "string (UUID) | null (reference to SSH key resource)",
   "defaultReference": {

@@ -38,6 +38,7 @@ All use `POST` method.
 {
   "id": "string (UUID)",
   "name": "string",
+  "description": "string (plain-text documentation written by users; may be empty)",
   "driverRef": {
     "is_predefined": boolean,
     "id": "string (driver ID, e.g. 'postgres', 'mysql')"
