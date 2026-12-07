@@ -191,9 +191,10 @@ it is followed by `[table output N: the whole table of R rows is stored as CSV]`
 cell has just the printed preview, and `table` fails for it with HTTP 404.
 
 Treat `VALID` and `WARNING` as success. For `ERROR`, inspect traceback/stdout/stderr, fix, and rerun. For `TIMEOUT`, the cell may still be running;
-use `--wait` for single-cell commands when you need longer polling, and for `cells run` inspect outputs or interrupt before continuing. In non-obvious
-cases, when using `--json` for commands that execute cells, check the returned execution status rather than relying only on process exit code. After
-errors, assume kernel state may be partially mutated.
+use `--wait` for single-cell commands when you need longer polling, and for `cells run` inspect outputs or interrupt before continuing. `NONE` means
+the cell was reset before it finished, for example because the kernel was restarted or stopped: the command exits 1, and the kernel state may be
+lost. In non-obvious cases, when using `--json` for commands that execute cells, check the returned execution status rather than relying only on
+process exit code. After errors, assume kernel state may be partially mutated.
 
 The kernel stays alive for 5 minutes after the last command that runs cells, reads cell outputs, or uses `notebook kernel ...`, so variables
 survive between commands even when the notebook is not open in a browser. Reading outputs counts only in a session with Full access and write
