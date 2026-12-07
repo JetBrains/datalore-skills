@@ -83,7 +83,8 @@ by a code cell only the preview exists, so read more of it with code.
 ## Execution statuses
 
 All: `NONE`, `STARTED`, `WAITING`, `PROCESSING_OUTPUT`, `VALID`, `ERROR`, `WARNING`, `TIMEOUT`. Terminal states: `VALID`, `ERROR`, `WARNING`. Treat
-`WARNING` as success.
+`WARNING` as success. A run call returns `NONE` when the cell was reset before it finished, for example because the kernel was restarted or
+stopped: the cell did not complete.
 
 `timeoutMs` is the server-side request wait window, not a total execution deadline. On `TIMEOUT`, the cell may still be running kernel-side;
 single-cell `--wait` commands keep polling until the CLI timeout, while `cells run` has no extra polling phase and exits 2 if the batch times out.
@@ -611,6 +612,7 @@ to each cell individually.
 | `null`      | All cells ran to completion (may include `ERROR` cells when `stopOnError: false`)            |
 | `"error"`   | First `ERROR` encountered with `stopOnError: true`                                           |
 | `"timeout"` | A cell exceeded `timeoutMs`. The kernel is still running it — interrupt before the next call |
+| `"cancelled"` | A cell was reset to `NONE` before it finished, for example because the kernel was restarted or stopped |
 
 **400** on: empty `cellIds`, any MARKDOWN or CONTROL cellId in the list.
 

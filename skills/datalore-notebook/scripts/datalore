@@ -201,7 +201,10 @@ ENV_API_TOKEN = "DATALORE_API_TOKEN"
 # Set together with DATALORE_API_TOKEN by hosts that manage access themselves, such as the Datalore AI agent.
 ENV_URL = "DATALORE_URL"
 ENV_WORKSPACE_ID = "DATALORE_WORKSPACE_ID"
+# Set by the Datalore AI agent harness for every command its agent runs; there the turn's DATALORE_API_TOKEN is the only credential.
+ENV_AI_HARNESS_STATE_DIR = "DATALORE_AI_HARNESS_STATE_DIR"
 TERMINAL_STATUSES = {"VALID", "ERROR", "WARNING"}
+EVALUATING_STATUSES = {"STARTED", "PROCESSING_OUTPUT"}
 CREATE_RUNNABLE_CELL_TYPES = {"CODE", "SQL", "CONTROL"}
 EDIT_RUNNABLE_CELL_TYPES = {"CODE", "SQL"}
 DEFAULT_TIMEOUT = 120
@@ -327,6 +330,15 @@ def fail_keychain(action, error):
 
 def require_keyring():
     return keyring
+
+
+def reject_ai_chat_without_access():
+    sys.exit(
+        "This Datalore AI chat has no access to Datalore now. The exact reason, and what the user can do, are stated in your "
+        "instructions for this turn.\n"
+        "Nothing on this machine can restore it: there is no keychain or other credential to look for. Stop using this CLI: tell "
+        "the user that reason and what they can do, without guessing other reasons, and end your turn."
+    )
 
 
 def preflight_keyring_access():
@@ -2434,11 +2446,21 @@ def is_terminal(status):
     return status in TERMINAL_STATUSES
 
 
+def cancelled_message(cell_id):
+    return f"Cell {cell_id} did not finish: it was reset to NONE, for example because the kernel was restarted or stopped."
+
+
+def exit_if_cancelled(cell_id, status):
+    if status == "NONE":
+        sys.exit(cancelled_message(cell_id))
+
+
 def wait_for_completion(session, cell_id, timeout):
-    """Poll /cell/outputs until a terminal status or timeout."""
+    """Poll /cell/outputs until a terminal status, a reset of the running cell, or timeout."""
     payload = {"notebookId": session.notebook_id_dict(), "cellId": cell_id}
     deadline = time.monotonic() + timeout
     interval = 0.5
+    saw_evaluation = False
 
     while time.monotonic() < deadline:
         time.sleep(interval)
@@ -2446,9 +2468,11 @@ def wait_for_completion(session, cell_id, timeout):
         print(f"  Waiting for cell {cell_id}... [{elapsed:.1f}s]", file=sys.stderr, end="\r")
         body = notebook_api_post(session, "/cell/outputs", payload)
         status = body.get("executionStatus", "")
-        if is_terminal(status):
+        # A starting kernel resets queued cells to NONE before it runs them, so only a reset after the evaluation started ends the wait.
+        if is_terminal(status) or (saw_evaluation and status == "NONE"):
             print(file=sys.stderr)  # clear the waiting line
             return body
+        saw_evaluation = saw_evaluation or status in EVALUATING_STATUSES
         interval = min(interval * 2, MAX_POLL_INTERVAL)
 
     print(file=sys.stderr)
@@ -2788,6 +2812,9 @@ def cmd_cells_run(args):
             exit_code = max(exit_code, 1)
         elif status == "TIMEOUT":
             exit_code = max(exit_code, 2)
+        elif status == "NONE":
+            print(cancelled_message(cell_id), file=sys.stderr)
+            exit_code = max(exit_code, 1)
 
     if body.get("stopped"):
         print(f"Stopped: {body.get('stoppedReason')}", file=sys.stderr)
@@ -2978,6 +3005,7 @@ def cmd_cell_create(args):
         output_text = format_run_result(run_result)
         if output_text:
             print(output_text)
+        exit_if_cancelled(cell_id, status)
 
         if args.wait and not is_terminal(status):
             result = wait_for_completion(session, cell_id, args.timeout)
@@ -2985,6 +3013,7 @@ def cmd_cell_create(args):
                 print(f"Timeout waiting for cell {cell_id}", file=sys.stderr)
                 sys.exit(2)
             print(format_outputs(result))
+            exit_if_cancelled(cell_id, result.get("executionStatus"))
             if result.get("executionStatus") == "ERROR":
                 sys.exit(1)
         elif status == "ERROR":
@@ -2995,6 +3024,7 @@ def cmd_cell_create(args):
             print(f"Timeout waiting for cell {cell_id}", file=sys.stderr)
             sys.exit(2)
         print(format_outputs(result))
+        exit_if_cancelled(cell_id, result.get("executionStatus"))
         if result.get("executionStatus") == "ERROR":
             sys.exit(1)
 
@@ -3053,6 +3083,7 @@ def cmd_cell_edit(args):
         output_text = format_run_result(run_result)
         if output_text:
             print(output_text)
+        exit_if_cancelled(cell_id, status)
 
         if args.wait and not is_terminal(status):
             result = wait_for_completion(session, cell_id, args.timeout)
@@ -3060,6 +3091,7 @@ def cmd_cell_edit(args):
                 print(f"Timeout waiting for cell {cell_id}", file=sys.stderr)
                 sys.exit(2)
             print(format_outputs(result))
+            exit_if_cancelled(cell_id, result.get("executionStatus"))
             if result.get("executionStatus") == "ERROR":
                 sys.exit(1)
         elif status == "ERROR":
@@ -3070,6 +3102,7 @@ def cmd_cell_edit(args):
             print(f"Timeout waiting for cell {cell_id}", file=sys.stderr)
             sys.exit(2)
         print(format_outputs(result))
+        exit_if_cancelled(cell_id, result.get("executionStatus"))
         if result.get("executionStatus") == "ERROR":
             sys.exit(1)
 
@@ -3092,6 +3125,7 @@ def cmd_cell_run(args):
     output_text = format_outputs(body)
     if output_text:
         print(output_text)
+    exit_if_cancelled(args.cell_id, status)
 
     if args.wait and not is_terminal(status):
         result = wait_for_completion(session, args.cell_id, args.timeout)
@@ -3099,6 +3133,7 @@ def cmd_cell_run(args):
             print(f"Timeout waiting for cell {args.cell_id}", file=sys.stderr)
             sys.exit(2)
         print(format_outputs(result))
+        exit_if_cancelled(args.cell_id, result.get("executionStatus"))
         if result.get("executionStatus") == "ERROR":
             sys.exit(1)
     elif status == "ERROR":
@@ -3202,12 +3237,14 @@ def cmd_cell_update_control(args):
         output_text = format_run_result(run_result)
         if output_text:
             print(output_text)
+        exit_if_cancelled(args.cell_id, status)
         if args.wait and not is_terminal(status):
             result = wait_for_completion(session, args.cell_id, args.timeout)
             if result is None:
                 print(f"Timeout waiting for cell {args.cell_id}", file=sys.stderr)
                 sys.exit(2)
             print(format_outputs(result))
+            exit_if_cancelled(args.cell_id, result.get("executionStatus"))
             if result.get("executionStatus") == "ERROR":
                 sys.exit(1)
         elif status == "ERROR":
@@ -3628,8 +3665,9 @@ def data_app_request(session, app_id, endpoint="", method="GET", params=None, te
                 message += f"\nThe app failed to start: see `workspace app {app_id}` and `workspace app {app_id} logs`."
             else:
                 message += (
-                    f"\nThe app is not running, and this command does not start it. Tell the user; start it with"
-                    f" `workspace app {app_id} start` only when the user asks, because the app then runs for everyone it is shared with."
+                    "\nThe app is not running, and this command does not start it. A started app runs for everyone it is shared"
+                    ' with, so starting it is the user\'s decision: tell the user, who starts it with the "Start app" button on the'
+                    " app's page. A Datalore AI agent cannot start a stopped app and must not offer to start it."
                 )
         sys.exit(message)
     return body.text if text else body
@@ -3649,6 +3687,11 @@ def print_data_app(body):
     print(f"  start command: {attributes.get('startCommand') or '?'}")
     print(f"  port: {attributes.get('httpPort', '?')}")
     print(f"  has content: {'yes' if body.get('artifactExists') else 'no'}")
+    if not attributes.get("enabled"):
+        print(
+            'The app is stopped. A Datalore AI agent cannot start it, even when the user asks, and must not offer to: only the'
+            ' user can, with the "Start app" button on the app\'s page.'
+        )
 
 
 def print_data_app_logs(logs, tail):
@@ -5021,7 +5064,7 @@ def build_parser():
     app_sub.add_parser(
         "start",
         help="Start the app, or restart it when it is running, which disconnects its viewers; returns at once, check the status"
-             " with `workspace app <app-id>`; requires write access to the app",
+             " with `workspace app <app-id>`; requires write access to the app; a Datalore AI agent can only restart a running app",
     )
     app_sub.add_parser("stop", help="Stop the app for all its viewers; requires write access to the app")
     p = app_sub.add_parser(
@@ -5854,6 +5897,8 @@ NOTEBOOK_RESOURCE_COMMAND_MAP = {
 def main():
     global NOTEBOOK_ID_OVERRIDE, WORKSPACE_ID_OVERRIDE, VERBOSE
     if not get_env_api_token():
+        if os.environ.get(ENV_AI_HARNESS_STATE_DIR):
+            reject_ai_chat_without_access()
         preflight_keyring_access()
     parser = build_parser()
     args = parser.parse_args()

@@ -570,6 +570,7 @@ result with `workspace app <app-id>` until the status is `RUNNING` or `CRASHED`.
 
 - `WORKSPACE` scope with `FULL` auth access; `USER_FULL` tokens are also supported; a browser session is refused
 - the caller must have write access to the app, otherwise the response is `403`
+- a Datalore AI agent cannot start a stopped app: `409`
 
 Returns `404` when the app is in the trash.
 
@@ -616,7 +617,7 @@ Takes a `multipart/form-data` body, also when it has no file, and returns the ap
 | `name`                 | App name                                                                                          |
 | `startCommand`         | Command that starts the app. Blank or left out together with `file` while the app has no content and keeps the command it was created with: chosen by the files, with `httpPort` when it is left out |
 | `httpPort`             | Port the app listens on, 1–65535                                                                  |
-| `enabled`              | `true` starts the app, `false` stops it                                                           |
+| `enabled`              | `true` starts the app, `false` stops it; `true` for a stopped app is `409` for a Datalore AI agent |
 | `instanceTypeId`       | Machine type of the app                                                                           |
 | `workspaceFilesAccess` | `NONE`, `READ` or `WRITE`: the app's access to the files of its workspace; `403` when it is more than the caller's access to the workspace |
 | `file`                 | Zip archive with the new content, at most 500,000,000 bytes (`413` beyond that); replaces the whole content; `403` for a Datalore AI agent |
