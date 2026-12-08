@@ -201,6 +201,11 @@ survive between commands even when the notebook is not open in a browser. Readin
 access to the notebook. After 5 minutes without such commands the kernel stops, unless the
 notebook is open in an editor or has background computation switched on; rerun the cells that define the state you need.
 
+The kernel stays alive for 5 minutes after the last command that runs cells, reads cell outputs, or uses `notebook kernel ...`, so variables
+survive between commands even when the notebook is not open in a browser. Reading outputs counts only in a session with Full access and write
+access to the notebook. After 5 minutes without such commands the kernel stops, unless the
+notebook is open in an editor or has background computation switched on; rerun the cells that define the state you need.
+
 Use `notebook agent stop` when the notebook agent itself should be released. Unlike `kernel interrupt`, it stops the whole computation and clears the
 kernel state.
 

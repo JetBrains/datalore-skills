@@ -2498,6 +2498,25 @@ def wait_for_run(session, run_id, timeout):
     return None  # timeout
 
 
+def wait_for_run(session, run_id, timeout):
+    """Poll the run until it is no longer RUNNING or timeout."""
+    deadline = time.monotonic() + timeout
+    interval = 0.5
+
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        elapsed = time.monotonic() + timeout - deadline
+        print(f"  Waiting for run {run_id}... [{elapsed:.1f}s]", file=sys.stderr, end="\r")
+        run = get_run(session, run_id)
+        if run.get("status") != "RUNNING":
+            print(file=sys.stderr)  # clear the waiting line
+            return run
+        interval = min(interval * 2, MAX_POLL_INTERVAL)
+
+    print(file=sys.stderr)
+    return None  # timeout
+
+
 def api_wait_timeout_ms(timeout_s):
     return min(max(int(timeout_s), 0) * 1000, MAX_API_TIMEOUT_MS)
 
