@@ -26,7 +26,7 @@ Workspace access additionally has a level (read, create, or full), so the agent 
 ### Supported versions
 
 - **Datalore Cloud**: use the latest skill version from the `main` branch. This is what the default install commands below install. Versioned branches are not intended for Datalore Cloud and may not work with it.
-- **Datalore On-Premises**: use the skill version matching the major version of your Datalore installation. Each major version has its own [branch](https://github.com/JetBrains/datalore-skills/branches) in this repository, for example, `2026.4` for Datalore 2026.4.x. Skill versions older than your Datalore installation may work, but this is not guaranteed. Skill versions newer than your Datalore installation are not supported. When you upgrade Datalore to a new major version, switch the skill to the matching branch.
+- **Datalore On-Premises**: use the skill version matching the major version of your Datalore installation. Each major version has its own [branch](https://github.com/JetBrains/datalore-skills/branches) in this repository, for example, `2026.5` for Datalore 2026.5.x. Skill versions older than your Datalore installation may work, but this is not guaranteed. Skill versions newer than your Datalore installation are not supported. When you upgrade Datalore to a new major version, switch the skill to the matching branch.
 
 The minimum supported Datalore On-Premises version is 2026.2.
 
@@ -42,10 +42,10 @@ For Datalore Cloud, install the latest skill version from `main`:
 npx skills add https://github.com/JetBrains/datalore-skills --skill datalore-notebook --global
 ```
 
-For Datalore On-Premises, install from the branch matching your Datalore major version (see [Supported versions](#supported-versions)), for example, `2026.4`:
+For Datalore On-Premises, install from the branch matching your Datalore major version (see [Supported versions](#supported-versions)), for example, `2026.5`:
 
 ```bash
-npx skills add https://github.com/JetBrains/datalore-skills/tree/2026.4 --skill datalore-notebook --global
+npx skills add https://github.com/JetBrains/datalore-skills/tree/2026.5 --skill datalore-notebook --global
 ```
 
 #### Claude Code plugin
@@ -56,16 +56,16 @@ For Datalore Cloud, install the latest skill version from `main`:
 /plugin install datalore-skills --marketplace JetBrains/datalore-skills
 ```
 
-For Datalore On-Premises, install from the branch matching your Datalore major version (see [Supported versions](#supported-versions)), for example, `2026.4`:
+For Datalore On-Premises, install from the branch matching your Datalore major version (see [Supported versions](#supported-versions)), for example, `2026.5`:
 
 ```
-/plugin install datalore-skills --marketplace JetBrains/datalore-skills#2026.4
+/plugin install datalore-skills --marketplace JetBrains/datalore-skills#2026.5
 ```
 
-On Claude Code versions earlier than 2.1.275, add the marketplace first, then install the plugin (for Datalore Cloud, omit `#2026.4`):
+On Claude Code versions earlier than 2.1.275, add the marketplace first, then install the plugin (for Datalore Cloud, omit `#2026.5`):
 
 ```
-/plugin marketplace add JetBrains/datalore-skills#2026.4
+/plugin marketplace add JetBrains/datalore-skills#2026.5
 /plugin install datalore-skills@jetbrains-datalore
 ```
 
@@ -73,11 +73,11 @@ Claude Code prefixes plugin skills with the plugin name, so the skill's command 
 
 To receive updates automatically, enable auto-update for the `jetbrains-datalore` marketplace in `/plugin` → **Marketplaces**. Otherwise, update manually with `claude plugin update datalore-skills@jetbrains-datalore`.
 
-When you upgrade Datalore On-Premises to a new major version, remove the marketplace and install the skill again from the matching branch, for example, `2026.4`:
+When you upgrade Datalore On-Premises to a new major version, remove the marketplace and install the skill again from the matching branch, for example, `2026.5`:
 
 ```
 /plugin marketplace remove jetbrains-datalore
-/plugin install datalore-skills --marketplace JetBrains/datalore-skills#2026.4
+/plugin install datalore-skills --marketplace JetBrains/datalore-skills#2026.5
 ```
 
 ### Usage
